@@ -2,7 +2,10 @@
 
 > **Esto no es el repositorio oficial de StreamElements.** Es una copia (fork) de
 > [StreamElements/obs-streamelements-core](https://github.com/StreamElements/obs-streamelements-core)
-> con **un único arreglo**. Todo lo demás es igual que el original.
+> compilada para OBS 33.
+>
+> **El arreglo de este fork ya está en el SE.Live oficial** desde noviembre de 2026. Si lo tienes al día, no necesitas esta versión.
+> **Official SE.Live has included an equivalent fix since November 2026.** If yours is up to date, you don't need this fork.
 
 ## 🇪🇸 Qué arregla
 
@@ -14,24 +17,25 @@ Con SE.Live instalado, **OBS se quedaba congelado** (sin responder, había que c
 
 **Por qué pasaba:** al cambiar de escena, SE.Live se quedaba «agarrando» la escena actual mientras le pedía a OBS que empezara la transición. Al mismo tiempo, OBS terminaba la transición anterior y necesitaba esa misma escena. Cada uno esperaba al otro y ninguno avanzaba.
 
-**El arreglo:** SE.Live suelta la escena antes de pedirle nada a OBS. El orden de las cosas y el comportamiento son los mismos; solo desaparece la espera infinita. Está en [`streamelements/SEVideoComposition.cpp`](streamelements/SEVideoComposition.cpp).
+**El arreglo:** SE.Live suelta la escena antes de pedirle nada a OBS. El orden de las cosas y el comportamiento son los mismos; solo desaparece la espera infinita. Está en [`streamelements/SEVideoComposition.cpp`](streamelements/SEVideoComposition.cpp). Desde la versión 26.12.16.1181, este fork usa directamente el código oficial, que lo resuelve de la misma manera.
 
 ## 🇪🇸 Cómo instalarlo
 
 1. Ten instalado SE.Live normal (la versión oficial) en OBS 33.
-2. Descarga **SE.Live-arreglado.zip** de [Releases](../../releases/latest).
+2. Descarga **SE.Live-arreglado.zip** de [Releases](../../releases) y descomprímelo.
 3. **Cierra OBS.**
-4. Copia `obs-streamelements-core.dll` (y `.pdb`) del zip en la carpeta de plugins de OBS, normalmente
-   `C:\Program Files\obs-studio\obs-plugins\64bit\`, y elige **Reemplazar**. Guarda antes una copia del archivo original por si quieres volver atrás.
+4. Abre **Instalar arreglo.exe** y acepta el permiso de administrador. Guarda una copia del original (`.bak`) y pone el arreglo.
 5. Abre OBS.
 
-Si actualizas SE.Live con su instalador oficial, se volverá a poner el archivo original: repite los pasos.
+A mano: copia `obs-streamelements-core.dll` (y `.pdb`) donde ya esté ese archivo, en `C:\ProgramData\obs-studio\plugins\obs-streamelements-core\` (SE.Live nuevo) o en `C:\Program Files\obs-studio\obs-plugins\64bit\` (SE.Live antiguo).
+
+Si actualizas SE.Live con su instalador oficial, se vuelve a poner la versión oficial.
 
 ## 🇬🇧 In English
 
 **Fixes:** OBS freezing (not crashing) with SE.Live when a custom canvas, such as the vertical one, uses a real transition: when enabling OBS transitions on the vertical canvas, on start-up with that option saved, and when switching scenes quickly. The cause was a lock-order deadlock between the UI thread (`SetCurrentScene` holding the current-scene lock across `obs_transition_start`) and the graphics thread (`transition_stop` → `GetCurrentSceneRef`). The fix releases the lock before calling into libobs.
 
-**Install:** close OBS, copy `obs-streamelements-core.dll` from **SE.Live-arreglado.zip** ([Releases](../../releases/latest)) over the one in `C:\Program Files\obs-studio\obs-plugins\64bit\`, and start OBS. Keep a backup of the original. Built for OBS 33 (Windows x64), with crash reporting disabled.
+**Install:** close OBS, unzip **SE.Live-arreglado.zip** ([Releases](../../releases)), run `Instalar arreglo.exe` and start OBS. It backs up the original first. Built for OBS 33 (Windows x64), with crash reporting disabled.
 
 ---
 
@@ -40,6 +44,12 @@ Si actualizas SE.Live con su instalador oficial, se volverá a poner el archivo 
 # obs-streamelements-core
 
 Core SE.Live OBS plugin.
+
+Documentation: **[Architecture](docs/architecture/)** — how the plugin is put
+together · **[JavaScript OBS API](docs/api/)** — the `window.host` surface a
+page sees · **[Analytics](docs/analytics/)** — every event we report and its
+payload. All three are published on GitHub Pages; links and detail in the
+three sections below.
 
 # JavaScript OBS API
 
@@ -52,11 +62,40 @@ That tree is the source of truth. It replaces `JavaScript OBS API Version
 [`tools/docx-to-markdown/`](tools/docx-to-markdown/) for how it was converted
 and verified.
 
+# Architecture
+
+How the plugin itself is put together — lifecycle, the service container and
+the injection rules, the host API bridge, compositions, outputs, UI,
+threading, diagnostics, build and testing — is documented in
+**[`docs/architecture/`](docs/architecture/)**, published beside the API
+reference at <a href="https://streamelements.github.io/obs-streamelements-core/architecture/" target="_blank">https://streamelements.github.io/obs-streamelements-core/architecture/</a>.
+
+Start with [the overview](docs/architecture/README.md); it has a map of the
+chapters and a table of where to start by what you are doing.
+
+# Analytics
+
+Every analytics event SE.Live reports — 22 names across three producers, the
+plugin, the Windows installer and the Windows uninstaller — and the exact
+payload each one carries is documented in
+**[`docs/analytics/`](docs/analytics/)**, published beside the other two at
+<a href="https://streamelements.github.io/obs-streamelements-core/analytics/" target="_blank">https://streamelements.github.io/obs-streamelements-core/analytics/</a>.
+
+Start with [the overview](docs/analytics/README.md). If you are about to
+write a query, read
+[Reading the data](docs/analytics/reading-the-data.md) first — it lists the
+places where the obvious reading of a field is wrong, and the rates whose
+denominator is not what it looks like.
+
+The events land in the SE.Live analytics dashboard: <a href="https://observatory.streamelements.dev/superset/dashboard/p/EwdyM758jQG/" target="_blank">https://observatory.streamelements.dev/superset/dashboard/p/EwdyM758jQG/</a>
+(internal, Superset). The docs stop at the wire — what the dashboard does
+with the payloads after that is defined there, not here.
+
 # Building locally
 
 This plugin does not build on its own. It is built as part of an obs-studio
 tree, and it has a hard dependency on the `obs-browser` plugin being present
-as a sibling — `StreamElementsBrowserWidget.cpp` includes
+as a sibling — `SEBrowserWidget.cpp` includes
 `../../obs-browser/panel/browser-panel.hpp` by relative path.
 
 ## Layout
@@ -71,7 +110,20 @@ obs-studio/
 ```
 
 Clone obs-studio with `--recursive` so `obs-browser` comes along. CI pins
-obs-studio to tag `31.1.2`; newer trees also work.
+obs-studio to tag `32.2.2`, the oldest OBS we support. That is deliberate:
+libobs refuses to load a module built against a newer libobs than its own, so
+building against the newest OBS makes the artifact inert on every older host.
+
+Register the plugin in the obs-studio tree by adding one line to
+`plugins/CMakeLists.txt`:
+
+```cmake
+add_obs_plugin(obs-streamelements-core)
+```
+
+On OBS 33.0.0 and later the macro is spelled `add_core_module(...)` and the line
+must go **before** that file's trailing `set_obs_core_modules()`; the rename
+landed in 33.0.0.
 
 ## Windows
 

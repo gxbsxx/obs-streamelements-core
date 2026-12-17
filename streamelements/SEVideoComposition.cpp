@@ -1,6 +1,4 @@
 #include "SEVideoComposition.hpp"
-
-#include <algorithm>
 #include <obs-frontend-api.h>
 #include <util/config-file.h>
 
@@ -9,7 +7,7 @@
 #include "SEUtils.hpp"
 #include "SEObsSceneManager.hpp"
 #include "SEMessageBus.hpp"
-#include "SEGlobalStateManager.hpp"
+#include "SEMain.hpp"
 
 #include "audio-wrapper-source.h"
 
@@ -94,32 +92,28 @@ static void transition_set_defaults(obs_source_t *transition, uint32_t width,
 	//obs_transition_set_scale_type(transition, OBS_TRANSITION_SCALE_ASPECT);
 }
 
-static void dispatch_external_event(std::string name, std::string args)
+//
+// Both audiences, always. Every announcement in this file went to pages and
+// to external controllers in the same breath, as two calls with identical
+// arguments -- fifteen pairs across the two composition files, which is
+// fifteen chances for them to drift apart. The composition carries what it
+// announces with, so it is what gets passed.
+//
+static void dispatch_event(SEVideoCompositionBase *self, std::string name, std::string args)
 {
-	std::string externalEventName =
-		name.c_str() + 4; /* remove 'host' prefix */
-	externalEventName[0] =
-		tolower(externalEventName[0]); /* lower case first letter */
-
-	SEMessageBus::GetInstance()->NotifyAllExternalEventListeners(
-		SEMessageBus::DEST_ALL_EXTERNAL,
-		SEMessageBus::SOURCE_APPLICATION, "OBS",
-		externalEventName,
-		CefParseJSON(args, JSON_PARSER_ALLOW_TRAILING_COMMAS));
-}
-
-static void dispatch_js_event(std::string name, std::string args)
-{
-	if (!SEGlobalStateManager::IsInstanceAvailable())
+	if (!self)
 		return;
 
-	auto apiServer = SEGlobalStateManager::GetInstance()
-				 ->GetWebsocketApiServer();
+	const auto &services = self->CompositionServices();
 
-	if (!apiServer)
-		return;
+	if (services.hostEventDispatcher) {
+		services.hostEventDispatcher->DispatchJSEventGlobal(name,
+								   args);
+	}
 
-	apiServer->DispatchJSEvent("system", name, args);
+	if (services.messageBus) {
+		services.messageBus->NotifyExternalHostEvent(name, args);
+	}
 }
 
 static void
@@ -146,8 +140,7 @@ dispatch_scene_changed_event(SEVideoCompositionBase *self,
 	std::string name = "hostActiveSceneChanged";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static void
@@ -160,8 +153,7 @@ dispatch_scene_list_changed_event(SEVideoCompositionBase *self)
 	std::string name = "hostSceneListChanged";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static void
@@ -174,8 +166,7 @@ dispatch_scenes_reset_begin_event(SEVideoCompositionBase *self)
 	std::string name = "hostVideoCompositionBeforeScenesReset";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static void
@@ -188,8 +179,7 @@ dispatch_scenes_reset_end_event(SEVideoCompositionBase *self)
 	std::string name = "hostVideoCompositionAfterScenesReset";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static void
@@ -214,8 +204,7 @@ dispatch_scene_item_list_changed_event(SEVideoCompositionBase *self,
 	std::string name = "hostSceneItemListChanged";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static bool
@@ -334,8 +323,7 @@ dispatch_transition_changed_event(SEVideoCompositionBase *self)
 	std::string name = "hostActiveTransitionChanged";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 
 	self->HandleTransitionChanged();
 }
@@ -348,6 +336,27 @@ static void handle_transition_change(void* my_data, calldata_t* cd)
 		static_cast<SEVideoCompositionBase *>(my_data);
 
 	dispatch_transition_changed_event(self);
+}
+
+//
+// The native composition's id, which is what hostActiveSceneChanging has
+// always carried -- even when the transition belongs to a custom
+// composition, because the handler is installed by the base class. Kept
+// as-is rather than reported as self->GetId(): a page may depend on it.
+//
+// For the native composition itself the manager handle is empty -- it is
+// built inside the manager's own constructor -- and its own id is the
+// answer anyway.
+//
+static std::string native_composition_id(SEVideoCompositionBase *self)
+{
+	if (auto manager =
+		    self->CompositionServices().videoCompositionManager.lock()) {
+		if (auto native = manager->GetObsNativeVideoComposition())
+			return native->GetId();
+	}
+
+	return self->GetId();
 }
 
 static void handle_transition_start(void *my_data, calldata_t *cd)
@@ -378,11 +387,7 @@ static void handle_transition_start(void *my_data, calldata_t *cd)
 
 	json11::Json json = json11::Json::object{
 		{"sceneId", GetIdFromPointer(destSource.Get())},
-		{"videoCompositionId",
-		 SEGlobalStateManager::GetInstance()
-			 ->GetVideoCompositionManager()
-			 ->GetObsNativeVideoComposition()
-			 ->GetId()},
+		{"videoCompositionId", native_composition_id(self)},
 		{"name", sourceName},
 		{"width", (int)obs_source_get_width(destSource)},
 		{"height", (int)obs_source_get_height(destSource)}};
@@ -390,8 +395,7 @@ static void handle_transition_start(void *my_data, calldata_t *cd)
 	std::string name = "hostActiveSceneChanging";
 	std::string args = json.dump();
 
-	dispatch_js_event(name, args);
-	dispatch_external_event(name, args);
+	dispatch_event(self, name, args);
 }
 
 static void handle_transition_stop(void *my_data, calldata_t *cd)
@@ -504,8 +508,7 @@ void SEVideoCompositionBase::SetName(std::string name)
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 }
 
 static std::string GetUniqueSceneNameInternal(std::string name, SEVideoCompositionBase::scenes_t& scenes)
@@ -913,8 +916,10 @@ public:
 };
 
 SEObsNativeVideoComposition::SEObsNativeVideoComposition(
-	SEObsNativeVideoComposition::Private)
-	: SEVideoCompositionBase("obs_native_video_composition", "default", "Default")
+	SEObsNativeVideoComposition::Private,
+	const SECompositionServices &compositionServices)
+	: SEVideoCompositionBase("obs_native_video_composition", "default",
+				 "Default", compositionServices)
 {
 	m_rootSource = SETRACE_ADDREF(obs_source_create_private(
 		"cut_transition", "SE.Live OBS main canvas root source",
@@ -992,8 +997,7 @@ void SEObsNativeVideoComposition::SetTransition(
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 }
 
 void SEObsNativeVideoComposition::SetTransitionDurationMilliseconds(
@@ -1006,8 +1010,7 @@ void SEObsNativeVideoComposition::SetTransitionDurationMilliseconds(
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 }
 
 obs_source_t* SEObsNativeVideoComposition::GetTransitionRef()
@@ -1124,8 +1127,12 @@ class SECustomVideoCompositionInfo
 private:
 	SEVideoCompositionEventListener *m_listener;
 
-	video_t *m_video = nullptr;
 	//obs_view_t *m_view = nullptr;
+	//
+	// The canvas, not its video_t: the video output is resolved from this
+	// on every GetVideo() because OBS replaces it on a video reset.
+	// CORE-4627.
+	//
 	obs_canvas_t *m_canvas = nullptr;
 	std::vector<std::shared_ptr<SELazyOBSVideoEncoderProvider>> m_streamingVideoEncoders;
 	std::vector<std::shared_ptr<SELazyOBSVideoEncoderProvider>>
@@ -1139,24 +1146,22 @@ private:
 public:
 	SECustomVideoCompositionInfo(
 		std::shared_ptr<SEVideoCompositionBase> owner,
-		SEVideoCompositionEventListener *listener,
-		std::string holder,
-		video_t *video, uint32_t baseWidth, uint32_t baseHeight,
+		SEVideoCompositionEventListener *listener, std::string holder,
+		uint32_t baseWidth, uint32_t baseHeight,
 		std::vector<std::shared_ptr<SELazyOBSVideoEncoderProvider>>
 			streamingVideoEncoders,
 		std::vector<std::shared_ptr<SELazyOBSVideoEncoderProvider>>
 			recordingVideoEncoders,
-		obs_canvas_t* canvas
+		obs_canvas_t *canvas
 		/* obs_view_t *view*/)
-		: SEVideoCompositionBase::CompositionInfo(
-			  owner, listener, holder),
+		: SEVideoCompositionBase::CompositionInfo(owner, listener,
+							  holder),
 		  m_compositionOwner(owner),
-		  m_video(video),
 		  m_baseWidth(baseWidth),
 		  m_baseHeight(baseHeight),
 		  m_listener(listener),
 		  m_canvas(canvas)
-		  //m_view(view)
+	//m_view(view)
 	{
 		for (auto encoder : streamingVideoEncoders) {
 			m_streamingVideoEncoders.push_back(encoder);
@@ -1195,7 +1200,43 @@ public:
 public:
 	virtual bool IsObsNative() { return false; }
 
-	virtual video_t *GetVideo() { return m_video; }
+	//
+	// Resolved from the canvas on every call, never cached. The canvas
+	// object outlives a video reset; the video_t inside it does not --
+	// obs_reset_video() frees every canvas mix and builds new ones, so a
+	// pointer taken once at construction dangles. CORE-4627.
+	//
+	// A null canvas means this info renders the native OBS canvas -- see
+	// the nullptr handed in by
+	// SEObsNativeVideoCompositionWithCustomEncoders. Both branches read
+	// live; neither is cached.
+	virtual video_t *GetVideo()
+	{
+		video_t *video = m_canvas ? obs_canvas_get_video(m_canvas)
+					  : obs_get_video();
+
+		if (!video) {
+			//
+			// The canvas is alive but has no video mix. OBS only
+			// restores a canvas mix after obs_reset_video() when
+			// obs_canvas_has_valid_video_info() holds for it (see
+			// restore_canvases in libobs/obs.c), and it reports
+			// nothing when it skips one -- so this is the only
+			// place the condition becomes visible. Outputs on this
+			// composition cannot start until it is restored.
+			// CORE-4627.
+			//
+			blog(LOG_ERROR,
+			     "[obs-streamelements-core]: video composition '%s' has no video output: its canvas ('%s') has no mix, outputs on it cannot start",
+			     GetComposition()
+				     ? GetComposition()->GetId().c_str()
+				     : "(no composition)",
+			     m_canvas ? obs_canvas_get_name(m_canvas)
+				      : "(none)");
+		}
+
+		return video;
+	}
 
 	virtual void GetVideoBaseDimensions(uint32_t *videoWidth,
 					    uint32_t *videoHeight)
@@ -1222,8 +1263,10 @@ SECustomVideoComposition::SECustomVideoComposition(
 	std::string name, uint32_t baseWidth, uint32_t baseHeight,
 	std::vector<std::string> &streamingVideoEncoderIds,
 	std::vector<OBSDataAutoRelease> &streamingVideoEncoderSettings,
-	std::vector<OBSDataAutoRelease> &streamingVideoEncoderHotkeyData)
-	: SEVideoCompositionBase("custom_video_composition",  id, name),
+	std::vector<OBSDataAutoRelease> &streamingVideoEncoderHotkeyData,
+	const SECompositionServices &compositionServices)
+	: SEVideoCompositionBase("custom_video_composition", id, name,
+				 compositionServices),
 	  m_baseWidth(baseWidth),
 	  m_baseHeight(baseHeight),
 	  m_transitionDurationMs(0)
@@ -1274,8 +1317,6 @@ SECustomVideoComposition::SECustomVideoComposition(
 	m_canvas = SETRACE_ADDREF(obs_canvas_create_private(
 		GetId().c_str(), &ovi, PROGRAM | EPHEMERAL));
 
-	m_video = obs_canvas_get_video(m_canvas);
-
 	obs_transition_set(m_rootSource, m_transition);
 
 	//obs_view_set_source(m_view, 0, m_rootSource);
@@ -1286,9 +1327,11 @@ SECustomVideoComposition::SECustomVideoComposition(
 	m_currentScene = SETRACE_ADDREF(obs_scene_get_ref(currentScene));
 	m_scenes.push_back(currentScene);
 
-	m_signalHandlerData = new SESignalHandlerData(nullptr, this);
-
-	add_scene_signals(currentScene, m_signalHandlerData);
+	//
+	// The signal data is built by AttachObsSignals(), which Create()
+	// calls once there is a shared_ptr to this object -- see its comment
+	// in the header.
+	//
 
 	transition_set_defaults(m_transition, m_baseWidth, m_baseHeight);
 
@@ -1346,14 +1389,17 @@ SECustomVideoComposition::SECustomVideoComposition(
 			FormatString(
 				"SECustomVideoComposition::ctor(streamingVideoEncoder[%d])",
 				idx),
-			SELazyOBSVideoEncoderProvider::CreateEncoderAllocator::
-				Create(streamingVideoEncoderIds[idx],
-				       FormatString(
-					       "%s: streaming video encoder %d",
-					       name.c_str(), idx + 1),
-				       settings,
-				       streamingVideoEncoderHotkeyData[idx],
-				       m_baseWidth, m_baseHeight, m_video));
+			SELazyOBSVideoEncoderProvider::CreateEncoderAllocator::Create(
+				streamingVideoEncoderIds[idx],
+				FormatString("%s: streaming video encoder %d",
+					     name.c_str(), idx + 1),
+				settings, streamingVideoEncoderHotkeyData[idx],
+				m_baseWidth, m_baseHeight,
+				[canvas = m_canvas]() -> video_t * {
+					return canvas ? obs_canvas_get_video(
+								canvas)
+						      : nullptr;
+				}));
 
 		m_streamingVideoEncoders.push_back(encoderProvider);
 	}
@@ -1385,13 +1431,18 @@ void SECustomVideoComposition::SetRecordingEncoders(
 			FormatString(
 				"SECustomVideoComposition::SetRecordingEncoders(recordingVideoEncoder[%d])",
 				idx),
-			SELazyOBSVideoEncoderProvider::CreateEncoderAllocator::
-				Create(recordingVideoEncoderIds[idx],
-				       FormatString("%s: recording video encoder %d",
-						    GetName().c_str(), idx + 1),
-				       recordingVideoEncoderSettings[idx],
-				       recordingVideoEncoderHotkeyData[idx],
-				       m_baseWidth, m_baseHeight, m_video));
+			SELazyOBSVideoEncoderProvider::CreateEncoderAllocator::Create(
+				recordingVideoEncoderIds[idx],
+				FormatString("%s: recording video encoder %d",
+					     GetName().c_str(), idx + 1),
+				recordingVideoEncoderSettings[idx],
+				recordingVideoEncoderHotkeyData[idx],
+				m_baseWidth, m_baseHeight,
+				[canvas = m_canvas]() -> video_t * {
+					return canvas ? obs_canvas_get_video(
+								canvas)
+						      : nullptr;
+				}));
 
 		m_recordingVideoEncoders.push_back(encoderProvider);
 	}
@@ -1399,10 +1450,16 @@ void SECustomVideoComposition::SetRecordingEncoders(
 
 SECustomVideoComposition::~SECustomVideoComposition()
 {
+	//
+	// First, before anything else is torn down: the handler takes `this`
+	// raw, so it must not be reachable past this point. CORE-4627.
+	//
+	signal_handler_disconnect(obs_get_signal_handler(),
+				  "canvas_video_reset",
+				  handle_canvas_video_reset, this);
+
 	m_streamingVideoEncoders.clear();
 	m_recordingVideoEncoders.clear();
-
-	m_video = nullptr;
 
 	if (m_audioWrapperSource) {
 		// Release output channel
@@ -1494,9 +1551,9 @@ SECustomVideoComposition::GetCompositionInfo(
 	std::shared_lock<decltype(m_mutex)> lock(m_mutex);
 
 	return std::make_shared<SECustomVideoCompositionInfo>(
-		shared_from_this(), listener, holder, m_video, m_baseWidth,
-		m_baseHeight, m_streamingVideoEncoders,
-		m_recordingVideoEncoders, m_canvas /*m_view*/);
+		shared_from_this(), listener, holder, m_baseWidth, m_baseHeight,
+		m_streamingVideoEncoders, m_recordingVideoEncoders,
+		m_canvas /*m_view*/);
 }
 
 obs_scene_t *SECustomVideoComposition::GetCurrentScene()
@@ -1545,10 +1602,123 @@ void SECustomVideoComposition::SerializeComposition(
 	output->SetDictionary(root);
 }
 
+void SECustomVideoComposition::AttachObsSignals()
+{
+	//
+	// An empty handle for the scene manager, which is the discriminator
+	// SESignalHandlerData reads: this path must not take a strong handle
+	// on the composition manager, because that manager owns this
+	// composition, which owns the signal data.
+	//
+	// weak_from_this() rather than this. The raw back-pointer it used to
+	// be outlived the composition whenever anything still held a
+	// reference to the data, which is the hazard
+	// DetachVideoComposition() exists to narrow; a weak handle answers
+	// it instead of depending on being detached in time.
+	//
+	m_signalHandlerData = new SESignalHandlerData(
+		std::weak_ptr<SEObsSceneManager>(),
+		m_compositionServices.videoCompositionManager,
+		weak_from_this(), m_compositionServices.hostEventDispatcher);
+
+	add_scene_signals(m_currentScene, m_signalHandlerData);
+
+	//
+	// Armed here, with the rest of the signals, and disconnected first
+	// thing in the destructor. See the comment on
+	// handle_canvas_video_reset: this is what keeps our private canvas's
+	// video mix alive across an obs_reset_video(). CORE-4627.
+	//
+	signal_handler_connect(obs_get_signal_handler(), "canvas_video_reset",
+			       handle_canvas_video_reset, this);
+}
+
+void SECustomVideoComposition::handle_canvas_video_reset(void *data,
+							 calldata_t *cd)
+{
+	SEAsyncCallContextMarker asyncMarker(__FILE__, __LINE__);
+
+	auto *self = static_cast<SECustomVideoComposition *>(data);
+
+	auto *canvas = (obs_canvas_t *)calldata_ptr(cd, "canvas");
+
+	//
+	// Only a reset of the MAIN canvas means obs_reset_video() ran, which
+	// is the thing that frees our mix. Our own canvas emits this signal
+	// too, from the repair below, so returning early here is also what
+	// keeps that from recursing.
+	//
+	auto *mainCanvas = SETRACE_ADDREF(obs_get_main_canvas());
+
+	const bool isMain = (mainCanvas && mainCanvas == canvas);
+
+	obs_canvas_release(SETRACE_DECREF(mainCanvas));
+
+	if (!isMain)
+		return;
+
+	self->RepairCanvasVideo();
+}
+
+void SECustomVideoComposition::RepairCanvasVideo()
+{
+	//
+	// The canvas handle is read under the lock and libobs is called
+	// outside it: holding a composition lock across a libobs call that
+	// emits signals synchronously is what deadlocked SetCurrentScene
+	// (CORE-4627 is not that bug, but it is the same trap).
+	//
+	obs_canvas_t *canvas = nullptr;
+
+	{
+		std::unique_lock<decltype(m_mutex)> lock(m_mutex);
+
+		canvas = m_canvas;
+	}
+
+	if (!canvas)
+		return;
+
+	obs_video_info ovi;
+
+	if (!obs_get_video_info(&ovi)) {
+		blog(LOG_ERROR,
+		     "[obs-streamelements-core]: video composition '%s': cannot read OBS video info, its video mix stays unavailable",
+		     GetId().c_str());
+
+		return;
+	}
+
+	ovi.base_width = m_baseWidth;
+	ovi.base_height = m_baseHeight;
+	ovi.output_width = m_baseWidth;
+	ovi.output_height = m_baseHeight;
+
+	//
+	// Safe against the dangling canvas->mix this exists to repair:
+	// obs_canvas_video_active() and obs_canvas_clear_mix() only ever
+	// compare that pointer, never dereference it, so the stale handle is
+	// cleared without a double free and a fresh mix is registered.
+	//
+	if (!obs_canvas_reset_video(canvas, &ovi)) {
+		blog(LOG_ERROR,
+		     "[obs-streamelements-core]: video composition '%s': failed rebuilding its video mix after an OBS video reset",
+		     GetId().c_str());
+
+		return;
+	}
+
+	blog(LOG_INFO,
+	     "[obs-streamelements-core]: video composition '%s': rebuilt its video mix after an OBS video reset",
+	     GetId().c_str());
+}
+
 std::shared_ptr<SECustomVideoComposition>
 SECustomVideoComposition::Create(
 	std::string id, std::string name, uint32_t width, uint32_t height,
-       CefRefPtr<CefValue> streamingVideoEncoders, CefRefPtr<CefValue> recordingVideoEncoders)
+	CefRefPtr<CefValue> streamingVideoEncoders,
+	CefRefPtr<CefValue> recordingVideoEncoders,
+	const SECompositionServices &compositionServices)
 {
 
 	std::vector<std::string> streamingVideoEncoderIds;
@@ -1566,7 +1736,8 @@ SECustomVideoComposition::Create(
 		result = Create(id, name, width, height,
 				streamingVideoEncoderIds,
 				streamingVideoEncoderSettings,
-				streamingVideoEncoderHotkeyData);
+				streamingVideoEncoderHotkeyData,
+				compositionServices);
 	} catch(...) {
 		result = nullptr;
 
@@ -1613,6 +1784,13 @@ SECustomVideoComposition::Create(
 
 	if (exception)
 		std::rethrow_exception(exception);
+
+	//
+	// Now, and not inside the constructor: this is the first point at
+	// which there is a shared_ptr for the callback data to be weak about.
+	//
+	if (result)
+		result->AttachObsSignals();
 
 	return result;
 }
@@ -1702,21 +1880,27 @@ void SECustomVideoComposition::SetTransition(
 
 	transition_set_defaults(m_transition, m_baseWidth, m_baseHeight);
 
-	{
-		std::shared_lock<decltype(m_currentSceneMutex)> currentSceneLock(
-			m_currentSceneMutex);
+	//
+	// The current scene is read out BEFORE obs_transition_set() rather
+	// than around it, for the reason spelled out in SetCurrentScene():
+	// obs_transition_set() emits "transition_stop" synchronously when a
+	// transition is already active, and our handler re-enters
+	// m_currentSceneMutex through GetCurrentSceneRef(). Two shared
+	// acquires on one thread deadlock only when a writer arrives between
+	// them, so this site was latent where SetCurrentScene's was certain
+	// -- the same hazard either way.
+	//
+	OBSSceneAutoRelease currentScene =
+		SETRACE_AUTODECREF(GetCurrentSceneRef());
 
-		obs_transition_set(transition,
-				   obs_scene_get_source(m_currentScene));
-	}
+	obs_transition_set(transition, obs_scene_get_source(currentScene));
 
 	auto jsonValue = CefValue::Create();
 	SerializeComposition(jsonValue);
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 	dispatch_transition_changed_event(this);
 }
 
@@ -1745,76 +1929,133 @@ void SECustomVideoComposition::SetTransitionDurationMilliseconds(
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 	dispatch_transition_changed_event(this);
 }
 
-bool SECustomVideoComposition::SetCurrentScene(obs_scene_t *scene)
+bool SECustomVideoComposition::SetCurrentScene(obs_scene_t* scene)
 {
 	if (!scene)
 		return false;
 
-	{
-		std::shared_lock<decltype(m_mutex)> lock(m_mutex);
+	std::shared_lock<decltype(m_mutex)> lock(m_mutex);
 
-		if (std::find(m_scenes.begin(), m_scenes.end(), scene) ==
-		    m_scenes.end())
-			return false;
-	}
+	for (auto item : m_scenes) {
+		if (scene == item) {
+			obs_scene_t *oldCurrentScene = nullptr;
 
-	// Only swap the pointer under the lock. Everything below calls into
-	// libobs, which fires signals synchronously -- and the graphics thread
-	// fires "transition_stop" into handle_transition_stop(), which takes
-	// m_currentSceneMutex (shared) while holding that signal's mutex.
-	// Holding m_currentSceneMutex across obs_transition_start() deadlocked
-	// the UI and graphics threads (OBS freezes when a canvas uses a real
-	// transition, on toggle, on startup, and on fast scene switching).
-	obs_scene_t *oldCurrentScene = nullptr;
-	{
-		std::unique_lock<decltype(m_currentSceneMutex)> currentSceneLock(
-			m_currentSceneMutex);
+			//
+			// m_currentSceneMutex guards m_currentScene and
+			// nothing else, so the swap happens under it while the
+			// libobs calls below happen OUTSIDE it. That is not
+			// tidying: holding it across obs_transition_start()
+			// deadlocks OBS outright.
+			//
+			// obs_transition_set(), which obs_transition_start()
+			// calls, emits "transition_stop" SYNCHRONOUSLY on the
+			// calling thread whenever a transition is already
+			// active (libobs obs-source-transition.c). Our handler
+			// for that signal, handle_transition_stop(), calls
+			// GetCurrentSceneRef(), which takes a shared_lock on
+			// this same mutex. A shared acquire nested inside this
+			// thread's own exclusive hold is undefined behaviour,
+			// and MSVC backs std::shared_mutex with an SRWLOCK
+			// that Microsoft documents as non-recursive: it parks
+			// for ever and the OBS UI thread is gone.
+			//
+			// Reproduced live on a canvas whose transition was a
+			// stinger: the stinger branch below starts the
+			// transition twice, so the second call always finds
+			// one active and always signals. Any transition type
+			// reaches it, though -- two scene changes inside one
+			// transition's duration is enough -- which is why the
+			// fix is the lock scope rather than the stinger
+			// branch. HandleObsSceneCollectionCleanupComplete()
+			// was already written this way.
+			//
+			// Swapping first also means a handler that runs
+			// re-entrantly sees the scene being switched TO, which
+			// is what an active-scene-changed event should name.
+			//
+			{
+				std::unique_lock<decltype(m_currentSceneMutex)>
+					currentSceneLock(m_currentSceneMutex);
 
-		if (m_currentScene == scene)
+				if (m_currentScene == scene)
+					return true;
+
+				//
+				// Takes over the reference m_currentScene
+				// held; released at the end of this block.
+				//
+				oldCurrentScene = m_currentScene;
+				m_currentScene = SETRACE_ADDREF(
+					obs_scene_get_ref(scene));
+			}
+
+			if (oldCurrentScene) {
+				auto source =
+					obs_scene_get_source(oldCurrentScene);
+
+				if (source) {
+					obs_source_dec_active(source);
+					obs_source_dec_showing(source);
+				}
+			}
+
+			obs_transition_start(
+				m_transition, OBS_TRANSITION_MODE_AUTO,
+				GetTransitionDurationMilliseconds(),
+				obs_scene_get_source(scene));
+
+			std::string transition_id =
+				obs_source_get_id(m_transition);
+
+			if (transition_id == "obs_stinger_transition") {
+				//
+				// You may be wondering what is going on here.
+				//
+				// Apparently, the STINGER transition, sets it's duration only after the
+				// first call to "obs_transition_start", and does not execute the first time it
+				// is being called, performing a CUT transition instead.
+				//
+				// Calling obs_transition_start() twice seems to fix this issue, and not
+				// interfere with other transition types.
+				//
+				// We will still execute it only for the STINGER transition just to be safe.
+				//
+				// NOTE: this second call is what makes the
+				// re-entrancy described above certain rather
+				// than occasional -- the first call leaves the
+				// transition active, so the second one always
+				// emits "transition_stop" inline.
+				//
+				obs_transition_start(
+					m_transition, OBS_TRANSITION_MODE_AUTO,
+					GetTransitionDurationMilliseconds(),
+					obs_scene_get_source(scene));
+			}
+
+			{
+				auto source = obs_scene_get_source(scene);
+
+				if (source) {
+					obs_source_inc_showing(source);
+					obs_source_inc_active(source);
+				}
+			}
+
+			if (oldCurrentScene) {
+				obs_canvas_scene_remove(oldCurrentScene);
+				obs_scene_release(
+					SETRACE_DECREF(oldCurrentScene));
+			}
+
 			return true;
-
-		oldCurrentScene = m_currentScene;
-		m_currentScene = SETRACE_ADDREF(obs_scene_get_ref(scene));
+		}
 	}
 
-	OBSSourceAutoRelease transition =
-		SETRACE_AUTODECREF(GetTransitionRef());
-
-	if (auto oldSource = obs_scene_get_source(oldCurrentScene)) {
-		obs_source_dec_active(oldSource);
-		obs_source_dec_showing(oldSource);
-	}
-
-	auto source = obs_scene_get_source(scene);
-
-	obs_transition_start(transition, OBS_TRANSITION_MODE_AUTO,
-			     GetTransitionDurationMilliseconds(), source);
-
-	// The STINGER transition only picks up its duration on the first
-	// obs_transition_start() and performs a CUT that time; a second call
-	// makes it run properly and does not affect other transition types.
-	if (transition && std::string(obs_source_get_id(transition)) ==
-				  "obs_stinger_transition")
-		obs_transition_start(transition, OBS_TRANSITION_MODE_AUTO,
-				     GetTransitionDurationMilliseconds(),
-				     source);
-
-	if (source) {
-		obs_source_inc_showing(source);
-		obs_source_inc_active(source);
-	}
-
-	if (oldCurrentScene) {
-		obs_canvas_scene_remove(oldCurrentScene);
-		obs_scene_release(SETRACE_DECREF(oldCurrentScene));
-	}
-
-	return true;
+	return false;
 }
 
 void SECustomVideoComposition::HandleObsSceneCollectionCleanup()
@@ -1927,10 +2168,10 @@ SEObsNativeVideoCompositionWithCustomEncoders::GetCompositionInfo(
 	obs_get_video_info(&ovi);
 
 	return std::make_shared<SECustomVideoCompositionInfo>(
-		shared_from_this(), listener, holder, obs_get_video(),
-		ovi.base_width,
+		shared_from_this(), listener, holder, ovi.base_width,
 		ovi.base_height, m_streamingVideoEncoders,
-		m_recordingVideoEncoders, nullptr /* render native OBS canvas */);
+		m_recordingVideoEncoders,
+		nullptr /* render native OBS canvas */);
 }
 
 obs_scene_t *SEObsNativeVideoCompositionWithCustomEncoders::AddScene(
@@ -1968,8 +2209,7 @@ void SEObsNativeVideoCompositionWithCustomEncoders::SetTransition(
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 }
 
 void SEObsNativeVideoCompositionWithCustomEncoders::
@@ -1982,8 +2222,7 @@ void SEObsNativeVideoCompositionWithCustomEncoders::
 
 	auto json = CefWriteJSON(jsonValue, JSON_WRITER_DEFAULT);
 
-	dispatch_js_event("hostVideoCompositionChanged", json);
-	dispatch_external_event("hostVideoCompositionChanged", json);
+	dispatch_event(this, "hostVideoCompositionChanged", json);
 }
 
 obs_source_t *SEObsNativeVideoCompositionWithCustomEncoders::GetTransitionRef()
@@ -2093,14 +2332,15 @@ SEObsNativeVideoCompositionWithCustomEncoders::GetCurrentSceneRef()
 SEObsNativeVideoCompositionWithCustomEncoders::
 		SEObsNativeVideoCompositionWithCustomEncoders(
 			SEObsNativeVideoCompositionWithCustomEncoders::Private,
-			std::string id,
+		const SECompositionServices &compositionServices, std::string id,
 		std::string name,
 		std::vector<std::string> & streamingVideoEncoderIds,
 		std::vector<OBSDataAutoRelease> & streamingVideoEncoderSettings,
 		std::vector<OBSDataAutoRelease> &
 			streamingVideoEncoderHotkeyData)
 		: SEVideoCompositionBase("custom_obs_native_video_composition",
-						     id, name)
+						     id, name,
+						     compositionServices)
 {
 		if (streamingVideoEncoderIds.size() !=
 			    streamingVideoEncoderSettings.size() ||
@@ -2121,16 +2361,22 @@ SEObsNativeVideoCompositionWithCustomEncoders::
 
 			auto encoderProvider = std::make_shared<
 				SELazyOBSVideoEncoderProvider>(
-				FormatString("SEObsNativeVideoCompositionWithCustomEncoders::ctor(streamingVideoEncoders[%d])", idx),
+				FormatString(
+					"SEObsNativeVideoCompositionWithCustomEncoders::ctor(streamingVideoEncoders[%d])",
+					idx),
 				SELazyOBSVideoEncoderProvider::
 					CreateEncoderAllocator::Create(
 						streamingVideoEncoderIds[idx],
-						FormatString("%s: streaming video encoder %d", name.c_str(), idx + 1),
+						FormatString(
+							"%s: streaming video encoder %d",
+							name.c_str(), idx + 1),
 						settings,
 						streamingVideoEncoderHotkeyData
 							[idx],
 						ovi.base_width, ovi.base_height,
-						obs_get_video()));
+						[]() -> video_t * {
+							return obs_get_video();
+						}));
 
 			m_streamingVideoEncoders.push_back(encoderProvider);
 		}
@@ -2193,19 +2439,22 @@ void SEObsNativeVideoCompositionWithCustomEncoders::SetRecordingEncoders(
 
 	for (size_t idx = 0; idx < recordingVideoEncoderSettings.size();
 	     ++idx) {
-		auto encoderProvider =
-			std::make_shared<SELazyOBSVideoEncoderProvider>(
-				FormatString("SEObsNativeVideoCompositionWithCustomEncoders::SetRecordingEncoders(recordingVideoEncoder[%d])", idx),
-				SELazyOBSVideoEncoderProvider::
-							 CreateEncoderAllocator::Create(
-					recordingVideoEncoderIds[idx],
+		auto encoderProvider = std::make_shared<
+			SELazyOBSVideoEncoderProvider>(
+			FormatString(
+				"SEObsNativeVideoCompositionWithCustomEncoders::SetRecordingEncoders(recordingVideoEncoder[%d])",
+				idx),
+			SELazyOBSVideoEncoderProvider::CreateEncoderAllocator::
+				Create(recordingVideoEncoderIds[idx],
 				       FormatString(
 					       "%s: recoding video encoder %d",
 					       GetName().c_str(), idx + 1),
-					recordingVideoEncoderSettings[idx],
-					recordingVideoEncoderHotkeyData[idx],
-					ovi.base_width, ovi.base_height,
-					obs_get_video()));
+				       recordingVideoEncoderSettings[idx],
+				       recordingVideoEncoderHotkeyData[idx],
+				       ovi.base_width, ovi.base_height,
+				       []() -> video_t * {
+					       return obs_get_video();
+				       }));
 
 		m_recordingVideoEncoders.push_back(encoderProvider);
 	}
@@ -2215,7 +2464,8 @@ std::shared_ptr<SEObsNativeVideoCompositionWithCustomEncoders>
 SEObsNativeVideoCompositionWithCustomEncoders::Create(
 	std::string id, std::string name,
 	CefRefPtr<CefValue> streamingVideoEncoders,
-	CefRefPtr<CefValue> recordingVideoEncoders)
+	CefRefPtr<CefValue> recordingVideoEncoders,
+	const SECompositionServices &compositionServices)
 {
 
 	std::vector<std::string> streamingVideoEncoderIds;
@@ -2233,7 +2483,8 @@ SEObsNativeVideoCompositionWithCustomEncoders::Create(
 	try {
 		result = Create(id, name, streamingVideoEncoderIds,
 				streamingVideoEncoderSettings,
-				streamingVideoEncoderHotkeyData);
+				streamingVideoEncoderHotkeyData,
+				compositionServices);
 	} catch (...) {
 		result = nullptr;
 

@@ -1,14 +1,21 @@
 #include "SEWidgetManager.hpp"
+
+#include "SEStatePersistence.hpp"
+#include "SEHostEventDispatcher.hpp"
+#include "ISEMenuManager.hpp"
 #include "SEUtils.hpp"
-#include "SEGlobalStateManager.hpp"
+#include "SEMain.hpp"
 
 #include <cassert>
 #include <mutex>
 
 #include <QApplication>
 
-SEWidgetManager::SEWidgetManager(QMainWindow *parent)
-	: m_parent(parent), m_nativeCentralWidget(nullptr)
+SEWidgetManager::SEWidgetManager(QMainWindow *parent,
+				 std::shared_ptr<SEApiServices> apiServices)
+	: m_parent(parent),
+	  m_nativeCentralWidget(nullptr),
+	  m_apiServices(apiServices)
 {
 	assert(parent);
 }
@@ -31,6 +38,14 @@ SEWidgetManager::SEWidgetManager(QMainWindow *parent)
 //
 SEWidgetManager::~SEWidgetManager()
 {
+	// FIRST, before anything below hides or removes a dock.
+	//
+	// Both of those emit synchronously, and this is the BASE destructor:
+	// the derived part is gone and the vtable is demoted to one where
+	// SerializeDockingWidgets() is pure virtual. A handler that ran here
+	// would schedule exactly that call (SELIVE-215).
+	*m_alive = false;
+
 	while (DestroyCurrentCentralWidget()) {
 		// NOP
 	}
@@ -58,6 +73,12 @@ SEWidgetManager::~SEWidgetManager()
 			     pair.first.c_str());
 			continue;
 		}
+
+		// Sever this dock's signals before touching it. m_alive above
+		// already makes the handlers no-ops; this stops them being
+		// entered at all, and a dock on its way out has nothing worth
+		// reporting.
+		QObject::disconnect(dock, nullptr, nullptr, nullptr);
 
 		if (m_parent)
 			m_parent->removeDockWidget(dock);
@@ -106,8 +127,9 @@ void SEWidgetManager::PushCentralWidget(
 	//if (m_currentCentralWidget) return;
 	if (m_nativeCentralWidget) return;
 
-	// This will be additionally enforced by OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED event
-	// handler in handle_obs_frontend_event defined in SEGlobalStateManager.cpp
+	// This will be additionally enforced by
+	// OBS_FRONTEND_EVENT_STUDIO_MODE_ENABLED event handler in
+	// handle_obs_frontend_event defined in SEMain.cpp
 	//obs_frontend_set_preview_program_mode(false);
 
 	// Make sure changes take effect by draining the event queue
@@ -220,27 +242,43 @@ bool SEWidgetManager::AddDockWidget(
 
 	class TrackedDockWidget : public QDockWidget {
 	public:
-		TrackedDockWidget(const QString &title,
-				  QWidget *parent = Q_NULLPTR,
-				  Qt::WindowFlags flags = Qt::WindowFlags())
-			: QDockWidget(title, parent, flags)
+		TrackedDockWidget(
+			std::shared_ptr<ISEHostEventDispatcher> dispatcher,
+			const QString &title, QWidget *parent = Q_NULLPTR,
+			Qt::WindowFlags flags = Qt::WindowFlags())
+			: QDockWidget(title, parent, flags),
+			  m_hostEventDispatcher(dispatcher)
 		{
 			setAttribute(Qt::WA_NativeWindow);
 		}
+
+	private:
+		//
+		// Held, not fetched: a local class has no enclosing object to
+		// reach through, and a dock outlives any particular call. Not
+		// a ring -- nothing the dispatcher holds owns a dock.
+		//
+		std::shared_ptr<ISEHostEventDispatcher> m_hostEventDispatcher;
 
 	protected:
 		virtual void resizeEvent(QResizeEvent *event) override
 		{
 			QDockWidget::resizeEvent(event);
 
-			AdviseHostUserInterfaceStateChanged();
+			if (m_hostEventDispatcher) {
+				m_hostEventDispatcher
+					->AdviseHostUserInterfaceStateChanged();
+			}
 		}
 
 		virtual void moveEvent(QMoveEvent *event) override
 		{
 			QDockWidget::moveEvent(event);
 
-			AdviseHostUserInterfaceStateChanged();
+			if (m_hostEventDispatcher) {
+				m_hostEventDispatcher
+					->AdviseHostUserInterfaceStateChanged();
+			}
 		}
 
 		virtual void closeEvent(QCloseEvent *event) override
@@ -264,13 +302,29 @@ bool SEWidgetManager::AddDockWidget(
 		}
 	};
 
-	QDockWidget *dock = new TrackedDockWidget(title, m_parent);
+	auto services = ApiServices();
+
+	QDockWidget *dock = new TrackedDockWidget(
+		services ? services->hostEventDispatcher : nullptr, title,
+		m_parent);
 
 	dock->setObjectName(QString(id));
 
 	dock->setAllowedAreas(allowedAreas);
 	dock->setFeatures(features);
 	dock->setWindowTitle(title);
+
+#ifdef _WIN32
+	// OBS can enter a nested event loop to load Twitch channel info
+	// just after restoring our docks. Do not have the restored windows
+	// compete for foreground focus while their native browser children
+	// are coming up. Mouse clicks and explicit focus still work.
+	const bool activateDock = SEIsEventPumpAllowed();
+	if (!activateDock)
+		dock->setAttribute(Qt::WA_ShowWithoutActivating);
+#else
+	const bool activateDock = true;
+#endif
 
 	dock->setWidget(widget);
 
@@ -315,9 +369,18 @@ bool SEWidgetManager::AddDockWidget(
 
 	std::string savedId = id;
 
+	// Both handlers below outlive this manager by construction: the
+	// connection belongs to the dock. See m_alive.
+	std::weak_ptr<bool> alive = m_alive;
+
 	QObject::connect(
 		dock, &QDockWidget::dockLocationChanged,
-		[savedId, dock, this](Qt::DockWidgetArea area) {
+		[savedId, dock, this, alive](Qt::DockWidgetArea area) {
+			auto live = alive.lock();
+
+			if (!live || !*live)
+				return;
+
 			std::lock_guard<std::recursive_mutex> guard(m_mutex);
 
 			if (!m_dockWidgets.count(savedId)) {
@@ -326,54 +389,63 @@ bool SEWidgetManager::AddDockWidget(
 
 			m_dockWidgetAreas[savedId] = area;
 
-			QtPostTask([]() -> void {
-				if (!SEGlobalStateManager::
-					    IsInstanceAvailable())
+			QtPostTask([statePersistence =
+					    m_statePersistence]() -> void {
+				auto persistence = statePersistence.lock();
+
+				if (!persistence)
 					return;
 
-				SEGlobalStateManager::GetInstance()
-					->PersistState();
+				persistence->PersistState();
 			});
 		});
 
-	QObject::connect(dock, &QDockWidget::visibilityChanged, [this]() {
-		QtPostTask([]() -> void {
-			if (!SEGlobalStateManager::
-				    IsInstanceAvailable())
+	QObject::connect(dock, &QDockWidget::visibilityChanged, [this, alive]() {
+		auto live = alive.lock();
+
+		if (!live || !*live)
+			return;
+
+		QtPostTask([statePersistence = m_statePersistence]() -> void {
+			auto persistence = statePersistence.lock();
+
+			if (!persistence)
 				return;
 
-			SEGlobalStateManager::GetInstance()
-				->PersistState();
+			persistence->PersistState();
 		});
 
+		//
+		// Captured, not fetched. This asked the singleton whether the
+		// plugin was still alive because it had no hold on what it
+		// wanted; now it takes the menu manager itself, weakly, so a
+		// task that lands after teardown finds an expired pointer
+		// instead of interrogating global state.
+		//
+		std::weak_ptr<ISEMenuManager> menuManager;
+
+		if (auto apiServices = ApiServices()) {
+			menuManager = apiServices->menuManager;
+		}
+
 		QtDelayTask(
-			[]() -> void {
-				if (!SEGlobalStateManager::
-					    IsInstanceAvailable())
+			[menuManager]() -> void {
+				auto menu = menuManager.lock();
+
+				if (!menu)
 					return;
 
-				if (!SEGlobalStateManager::
-					     GetInstance()
-						     ->IsInitialized())
-					return;
-
-				auto menuManager =
-					SEGlobalStateManager::
-						GetInstance()
-							->GetMenuManager();
-
-				if (!menuManager)
-					return;
-
-				menuManager->Update();
+				menu->Update();
 			},
 			1);
 	});
 
-	// Make effort to display QDockWidget on top of the main window right away
-	dock->raise();
-	dock->activateWindow();
-	dock->raise();
+	// Bring docks opened at runtime to the front.
+	if (activateDock) {
+		dock->raise();
+		dock->activateWindow();
+		dock->raise();
+	}
 
 	return true;
 }
@@ -599,6 +671,15 @@ void SEWidgetManager::GetDockWidgetIdentifiers(
 	for (auto imap : m_dockWidgets) {
 		result.push_back(imap.first);
 	}
+}
+
+bool SEWidgetManager::HasDockWidget(const char *const id)
+{
+	assert(id);
+
+	std::lock_guard<std::recursive_mutex> guard(m_mutex);
+
+	return m_dockWidgets.count(id) > 0;
 }
 
 QDockWidget *SEWidgetManager::GetDockWidget(const char *const id)

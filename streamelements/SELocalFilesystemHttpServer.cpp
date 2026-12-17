@@ -1,16 +1,12 @@
-#include "SELocalFilesystemHttpServer.hpp" 
+#include "SELocalFilesystemHttpServer.hpp"
+#include "SELocalFileReader.hpp"
 #include "SEUtils.hpp"
 
 #include <obs.h>
 #include <QUrl>
 #include <QUrlQuery>
 
-#include <algorithm>
-
-static size_t LocalReadFile(void *buffer, size_t len, FILE *wf)
-{
-	return fread(buffer, 1, len, wf);
-}
+#include <regex>
 
 SELocalFilesystemHttpServer::
 SELocalFilesystemHttpServer() {
@@ -31,7 +27,9 @@ SELocalFilesystemHttpServer() {
 		std::string urlString = url.url().toStdString();
 		std::string path;
 
-		if (!VerifySessionSignedAbsolutePathURL(urlString, path)) {
+		if (!SELocalFilesystemHttpServer::
+			    VerifySessionSignedAbsolutePathURL(urlString,
+							       path)) {
 			blog(LOG_WARNING,
 			     "SELocalFilesystemHttpServer: invalid request signature: %s",
 			     urlString.c_str());
@@ -59,14 +57,9 @@ SELocalFilesystemHttpServer() {
 			"SELocalFilesystemHttpServer: serving file from path: %s",
 			path.c_str());
 
-		#ifdef _WIN32
-		std::wstring wpath = utf8_to_wstring(path);
-		int handle = _wopen(wpath.c_str(), O_BINARY | O_RDONLY);
-		#else
-		int handle = ::open(path.c_str(), O_RDONLY);
-		#endif
-
-		if (handle < 0) {
+		std::shared_ptr<SELocalFileReader> file =
+			SELocalFileReader::Open(std::filesystem::u8path(path));
+		if (!file) {
 			blog(LOG_WARNING,
 				"SELocalFilesystemHttpServer: file not found: %s",
 				path.c_str());
@@ -80,35 +73,23 @@ SELocalFilesystemHttpServer() {
 			return;
 		}
 
-		int buflen = 32768;
-		char *buffer = new char[buflen];
+		if (file->Size() == 0) {
+			res.set_content("", "application/octet-stream");
+		} else {
+			res.set_content_provider(
+				file->Size(), "application/octet-stream",
+				[file](size_t offset, size_t length,
+				       httplib::DataSink &sink) {
+					SELocalFileReader::Buffer buffer;
+					const auto count = file->ReadChunk(
+						offset, length, buffer);
+					if (count == 0)
+						return false;
 
-		httplib::ContentProvider content_provider =
-			[handle,buffer,buflen](size_t offset, size_t length,
-				httplib::DataSink &sink)
-		{
-			UNUSED_PARAMETER(offset);
-			
-			int req_read = std::min(buflen, (int)length);
-			int bytes_read = read(handle, buffer, req_read);
-
-			if (bytes_read > 0) {
-				sink.write(buffer, bytes_read);
-			} else {
-				sink.done();
-			}
-
-			return true;
-		};
-
-		res.set_content_provider(
-			os_get_file_size(path.c_str()),
-			"application/octet-stream",
-			content_provider,
-			[handle,buffer]() -> void {
-				delete[] buffer;
-				::close(handle);
-			});
+					sink.write(buffer, count);
+					return true;
+				});
+		}
 
 		res.status = 200;
 		res.reason = "OK";
@@ -126,4 +107,58 @@ SELocalFilesystemHttpServer() {
 SELocalFilesystemHttpServer::~SELocalFilesystemHttpServer()
 {
 	m_server->Stop();
+}
+
+std::string SELocalFilesystemHttpServer::CreateSessionSignedAbsolutePathURL(
+	std::wstring path)
+{
+	// static, because constructing a std::wregex compiles the pattern and
+	// this is called once per asset. getAllRazerWyvrnEvents signs ~23,700
+	// URLs in one call; at two fresh regexes each that was ~47,000 pattern
+	// compilations and the dominant cost of the whole request.
+	static const std::wregex kHash(L"#");
+	static const std::wregex kAmp(L"&");
+
+	path = std::regex_replace(path, kHash, L"%23");
+	path = std::regex_replace(path, kAmp, L"%26");
+
+	QUrl parts(GetBaseUrl().c_str());
+
+	parts.setPath(
+		QString::fromStdWString((std::wstring(L"/") + path).c_str()));
+
+	std::string message = parts.path().toStdString();
+
+	message = message.erase(0, 1);
+
+	return parts.url().toStdString() + std::string("?digest=") +
+	       CreateSessionMessageSignature(message);
+}
+
+bool SELocalFilesystemHttpServer::VerifySessionSignedAbsolutePathURL(
+	std::string url, std::string &path)
+{
+	QUrl parts(url.c_str());
+
+	path = parts.path().toStdString();
+
+	path = path.erase(0, 1);
+
+	if (!parts.hasQuery())
+		return false;
+
+	QUrlQuery query(parts.query());
+
+	if (!query.hasQueryItem("digest"))
+		return false;
+
+	std::string signature = query.queryItemValue("digest").toStdString();
+
+	//
+	// A copy, because VerifySessionMessageSignature takes its message by
+	// non-const reference and `path` is this function's out-parameter.
+	//
+	std::string message = path;
+
+	return VerifySessionMessageSignature(message, signature);
 }

@@ -96,7 +96,7 @@ jobs:
 
 
 
-            curl -kL -o ${{ github.workspace }}\..\obs-streamelements-uninstaller\obs-streamelements-uninstaller.exe https://cdn.streamelements.com/obs/dist/obs-streamelements/windows/qa/obs-streamelements-uninstaller.exe -f --retry 5 -C -
+            curl -kL -o ${{ github.workspace }}\..\obs-streamelements-uninstaller\obs-streamelements-uninstaller.exe https://cdn.streamelements.com/obs/dist/obs-streamelements-uninstaller/windows/qa/obs-streamelements-uninstaller.exe -f --retry 5 -C -
 
 
 
@@ -230,7 +230,7 @@ jobs:
           azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
           endpoint: https://eus.codesigning.azure.net/
           signing-account-name: SE-Live
-          certificate-profile-name: SE-Live
+          certificate-profile-name: StreamElements
           files-folder: '${{ github.workspace }}'
           files-folder-filter: exe,dll,msi
           file-digest: SHA256

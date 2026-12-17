@@ -1,7 +1,7 @@
 #include "SEBrowserWidget.hpp"
 #include "SEApiMessageHandler.hpp"
 #include "SEUtils.hpp"
-#include "SEGlobalStateManager.hpp"
+#include "SEMain.hpp"
 #include "SEVideoCompositionViewWidget.hpp"
 
 #include "../../obs-browser/panel/browser-panel.hpp"
@@ -206,12 +206,12 @@ static const char* itoa(int input, char* buf, int radix)
 
 SEBrowserWidget::SEBrowserWidget(
 	QWidget *parent,
-	SEMessageBus::message_destination_filter_flags_t
-		messageDestinationFlags, const char *const url,
-	const char *const executeJavaScriptCodeOnLoad,
+	SEMessageBus::message_destination_filter_flags_t messageDestinationFlags,
+	const char *const url, const char *const executeJavaScriptCodeOnLoad,
 	const char *const reloadPolicy, const char *const locationArea,
-	const char *const id,
-	std::shared_ptr<SEApiMessageHandler> apiMessageHandler, bool isIncognito)
+	const char *const id, std::shared_ptr<SEApiServices> apiServices,
+	std::shared_ptr<SEApiMessageHandler> apiMessageHandler,
+	bool isIncognito)
 	: QWidget(parent),
 	  m_messageDestinationFlags(messageDestinationFlags),
 	  m_url(url),
@@ -220,8 +220,7 @@ SEBrowserWidget::SEBrowserWidget(
 						: executeJavaScriptCodeOnLoad),
 	  m_reloadPolicy(reloadPolicy),
 	  m_pendingLocationArea(locationArea == nullptr ? "" : locationArea),
-	  m_clientId(id == nullptr ? CreateGloballyUniqueIdString()
-				    : id),
+	  m_clientId(id == nullptr ? CreateGloballyUniqueIdString() : id),
 	  m_requestedApiMessageHandler(apiMessageHandler),
 	  m_isIncognito(isIncognito)
 {
@@ -250,14 +249,26 @@ SEBrowserWidget::SEBrowserWidget(
 
 	if (m_requestedApiMessageHandler == nullptr) {
 		m_requestedApiMessageHandler =
-			std::make_shared<SEApiMessageHandler>("unknown");
+			std::make_shared<SEApiMessageHandler>("unknown",
+							      apiServices);
 	}
 
 	m_requestedApiMessageHandler->SetBrowserWidget(this);
 
-	uint16_t port = SEGlobalStateManager::GetInstance()
-				->GetWebsocketApiServer()
-				->GetPort();
+	//
+	// Kept locally for the rest of the constructor, because the members
+	// are weak: everything below runs while the bundle is provably
+	// alive, so there is nothing to be gained by locking it twice.
+	//
+	auto apiServer = apiServices ? apiServices->apiMessageSink : nullptr;
+
+	m_apiServer = apiServer;
+	m_videoCompositionManager =
+		apiServices ? apiServices->videoCompositionManager : nullptr;
+	m_hostEventDispatcher =
+		apiServices ? apiServices->hostEventDispatcher : nullptr;
+
+	uint16_t port = apiServer ? apiServer->GetPort() : 0;
 
 	m_msgHandler = [this](std::shared_ptr<SEWebsocketApiServer::ClientInfo> source,
 			      CefRefPtr<CefProcessMessage> msg) {
@@ -273,10 +284,9 @@ SEBrowserWidget::SEBrowserWidget(
 								       msg, 0);
 	};
 
-	SEGlobalStateManager::GetInstance()
-		->GetWebsocketApiServer()
-		->RegisterMessageHandler(
-			m_clientId, m_msgHandler);
+	if (apiServer) {
+		apiServer->RegisterMessageHandler(m_clientId, m_msgHandler);
+	}
 
 	if (m_isIncognito) {
 		char cookie_store_name[128];
@@ -289,16 +299,17 @@ SEBrowserWidget::SEBrowserWidget(
 
 		const char *path = obs_module_config_path(cookie_store_name);
 
-		SEGlobalStateManager::GetInstance()
-			->GetCleanupManager()
-			->AddPath(path);
+		if (apiServices && apiServices->cleanupManager) {
+			apiServices->cleanupManager->AddPath(path);
+		}
 
 		bfree((void*)path);
 
 		m_separateCookieManager =
-			SEGlobalStateManager::GetInstance()
-				->GetCef()
-				->create_cookie_manager(cookie_store_name, false);
+			apiServices && apiServices->cef
+				? apiServices->cef->create_cookie_manager(
+					  cookie_store_name, false)
+				: nullptr;
 
 		m_separateCookieManager->DeleteCookies("", "");
 	}
@@ -307,16 +318,16 @@ SEBrowserWidget::SEBrowserWidget(
 	m_cefWidgetContainer->setAttribute(Qt::WA_NativeWindow);
 
 	m_cefWidget =
-		SEGlobalStateManager::GetInstance()
-			->GetCef()
-			->create_widget(
+		apiServices->cef->create_widget(
 				m_cefWidgetContainer,
 				GetInitialPageURLInternal(),
 				m_separateCookieManager
 					? m_separateCookieManager
-					: SEGlobalStateManager::
-						  GetInstance()
-							  ->GetCookieManager());
+					: apiServices->cefCookieManager);
+
+#ifdef _WIN32
+	m_cefWidget->installEventFilter(this);
+#endif
 
 	char portBuffer[8];
 
@@ -445,8 +456,12 @@ SEBrowserWidget::SEBrowserWidget(
 
 	m_cefWidget->setStartupScript(script + m_executeJavaScriptCodeOnLoad);
 
-	SEMessageBus::GetInstance()->AddListener(
-		m_clientId, m_messageDestinationFlags);
+	if (apiServices && apiServices->messageBus) {
+		m_messageBus = apiServices->messageBus;
+
+		apiServices->messageBus->AddListener(
+			m_clientId, m_messageDestinationFlags);
+	}
 
 	s_widgets[m_clientId] = this;
 
@@ -518,9 +533,8 @@ void SEBrowserWidget::DestroyBrowser()
 
 	RemoveVideoCompositionView();
 
-	if (SEGlobalStateManager::IsInstanceAvailable()) {
-		auto apiServer = SEGlobalStateManager::GetInstance()
-					 ->GetWebsocketApiServer();
+	{
+		auto apiServer = m_apiServer.lock();
 
 		if (apiServer) {
 			apiServer->UnregisterMessageHandler(m_clientId,
@@ -530,6 +544,19 @@ void SEBrowserWidget::DestroyBrowser()
 
 	if (m_requestedApiMessageHandler) {
 		m_requestedApiMessageHandler->SetBrowserWidget(nullptr);
+	}
+
+	{
+		//
+		// Pairs with the AddListener in the constructor. Without it
+		// the bus kept this target -- and the SEHttpServerManager it
+		// made for it -- for the life of the process.
+		//
+		auto messageBus = m_messageBus.lock();
+
+		if (messageBus) {
+			messageBus->RemoveListener(m_clientId);
+		}
 	}
 
 	if (s_widgets.count(m_clientId)) {
@@ -605,9 +632,43 @@ void SEBrowserWidget::BrowserLoadInitialPage(const char *const url)
 	m_cefWidget->setURL(m_url);
 }
 
+#ifdef _WIN32
+bool SEBrowserWidget::eventFilter(QObject *watched, QEvent *event)
+{
+	if (watched == m_cefWidget && event->type() == QEvent::ChildPolished) {
+		// obs-browser builds the native window container when the panel
+		// is shown. ChildPolished lets us observe it once it is a widget,
+		// without depending on obs-browser's private widget layout.
+		auto *child = static_cast<QChildEvent *>(event)->child();
+		if (child->inherits("QWindowContainer"))
+			child->installEventFilter(this);
+	}
+
+	if (event->type() == QEvent::FocusIn &&
+	    watched->inherits("QWindowContainer") &&
+	    static_cast<QFocusEvent *>(event)->reason() ==
+		    Qt::ActiveWindowFocusReason) {
+		// A top-level activation restores Qt's logical focus. For a
+		// QWindowContainer, delivering that event also calls Win32
+		// SetFocus on the embedded window. Two floating docks can
+		// repeatedly activate each other this way.
+		return true;
+	}
+
+	return QWidget::eventFilter(watched, event);
+}
+#endif
+
 void SEBrowserWidget::focusInEvent(QFocusEvent *event)
 {
 	QWidget::focusInEvent(event);
+
+#ifdef _WIN32
+	// Do not turn a passive window activation into an explicit focus
+	// request by forwarding it with QWidget::setFocus's default reason.
+	if (event->reason() == Qt::ActiveWindowFocusReason)
+		return;
+#endif
 
 	if (IsTraceLogLevel()) {
 		blog(LOG_INFO, "QWidget::focusInEvent: reason %d: %s",
@@ -632,29 +693,26 @@ void SEBrowserWidget::focusOutEvent(QFocusEvent *event)
 
 void SEBrowserWidget::RemoveVideoCompositionView()
 {
-	if (!m_activeVideoCompositionViewWidget)
-		return;
+	auto view = m_activeVideoCompositionViewWidget;
+	auto container = m_activeVideoCompositionViewWidgetContainer;
+	m_activeVideoCompositionViewWidget.clear();
+	m_activeVideoCompositionViewWidgetContainer.clear();
 
-	// Both members are QPointer, so a widget Qt already destroyed -- these
-	// are children of this widget and of each other -- reads back null and
-	// is not deleted a second time (CORE-786). Destroy() still has to run
-	// deterministically, which is why these are deleted by hand rather than
-	// left to the parent.
-	m_activeVideoCompositionViewWidget->hide();
-	m_activeVideoCompositionViewWidget->Destroy();
-	m_activeVideoCompositionViewWidget->setParent(nullptr);
-	delete m_activeVideoCompositionViewWidget.data();
+	// Delete both in place. Turning a native preview into a top-level
+	// widget just before deleting it moves Qt's static repaint entries
+	// while a dock is being removed (SELIVE-2T9). QWidget's destructor
+	// already removes the widget from its parent and repaint manager.
+	// Clear our handles before hide() can dispatch callbacks, and keep
+	// the local QPointers in case Qt deletes either widget during delivery.
+	if (view)
+		view->hide();
+	if (view)
+		view->Destroy();
+	delete view.data();
 
-	m_activeVideoCompositionViewWidget = nullptr;
-
-	if (m_activeVideoCompositionViewWidgetContainer) {
-		m_activeVideoCompositionViewWidgetContainer->hide();
-		m_activeVideoCompositionViewWidgetContainer->setParent(
-			nullptr);
-		delete m_activeVideoCompositionViewWidgetContainer.data();
-	}
-
-	m_activeVideoCompositionViewWidgetContainer = nullptr;
+	if (container)
+		container->hide();
+	delete container.data();
 }
 
 void SEBrowserWidget::UpdateCoords()
@@ -749,9 +807,31 @@ void SEBrowserWidget::DeserializeVideoCompositionView(
 
 	std::string videoCompositionId = root->GetString("videoCompositionId");
 
-	auto videoComposition = SEGlobalStateManager::GetInstance()
-		->GetVideoCompositionManager()
-		->GetVideoCompositionById(videoCompositionId);
+	auto videoCompositionManager = m_videoCompositionManager.lock();
+
+	if (!videoCompositionManager)
+		return;
+
+	//
+	// Down from the interface to the implementation, which is the one
+	// place in the plug-in that does this and wants explaining.
+	//
+	// SEVideoCompositionViewWidget renders the composition, so it needs
+	// the obs-level SEVideoCompositionBase rather than the four methods
+	// on ISEVideoComposition. The alternative is a constructor
+	// parameter threaded through all five classes that build a browser
+	// widget -- a dialog manager, a widget manager, a pop-up manager, a
+	// worker manager and the native UI controls -- none of which holds
+	// a video composition manager or has any reason to.
+	//
+	// dynamic_pointer_cast rather than static_: every
+	// ISEVideoComposition in this program is a SEVideoCompositionBase,
+	// and if that ever stops being true this fails closed.
+	//
+	auto videoComposition =
+		std::dynamic_pointer_cast<SEVideoCompositionBase>(
+			videoCompositionManager->GetVideoComposition(
+				videoCompositionId));
 
 	if (!videoComposition.get())
 		return;

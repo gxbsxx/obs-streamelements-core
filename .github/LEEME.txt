@@ -1,7 +1,10 @@
 SE.Live arreglado (fork no oficial de obs-streamelements-core)
 
-Qué arregla: OBS ya no se queda congelado al usar transiciones en el lienzo vertical,
-al abrir OBS con esa opción activa ni al cambiar de escena muy rápido.
+Basado en SE.Live 26.12.16.1181, compilado para OBS 33 (Windows).
+
+El arreglo (OBS congelado al usar transiciones en el lienzo vertical) ya viene
+también en el SE.Live oficial desde noviembre de 2026. Si tienes el oficial al
+día, no necesitas esto.
 
 Cómo instalarlo:
 1. Ten instalado SE.Live oficial en OBS 33 (Windows).
@@ -10,7 +13,9 @@ Cómo instalarlo:
    de administrador. Guarda una copia del original y pone el arreglo.
 4. Abre OBS.
 
-A mano: copia obs-streamelements-core.dll (y .pdb) en
-C:\Program Files\obs-studio\obs-plugins\64bit\ y elige Reemplazar.
+A mano: copia obs-streamelements-core.dll (y .pdb) en la carpeta donde ya esté
+ese archivo y elige Reemplazar:
+- SE.Live nuevo:   C:\ProgramData\obs-studio\plugins\obs-streamelements-core\
+- SE.Live antiguo: C:\Program Files\obs-studio\obs-plugins\64bit\
 
 Más información: https://github.com/gxbsxx/obs-streamelements-core

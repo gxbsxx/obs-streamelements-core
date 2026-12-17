@@ -1,7 +1,10 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
+
+class SEPerformanceHistoryTracker;
 
 //
 // Backend-agnostic crash-time collection.
@@ -80,6 +83,17 @@ public:
 	// the fault point and must leave this false.
 	void WalkStack(void *contextRecord, bool skipOwnLeadingFrames = false);
 
+	// The crash-plumbing functions the abort door runs through, by
+	// address. Supplying them is what lets the leading-frame skip above
+	// recognise the CRT's `raise`/`abort` -- which are INNERMOST on the
+	// purecall door, so a skip that only knows about our own frames skips
+	// nothing and the gate rubber-stamps every abort in the process
+	// (SELIVE-230).
+	//
+	// Call before WalkStack(). Windows x64 only; a no-op elsewhere.
+	void SetCrashPlumbingFunctions(const void *const *plumbing,
+				       size_t count);
+
 	// The module-of-interest verdict: false means the crashing stack never
 	// passed through our code and the report must be suppressed entirely.
 	// This is the gate that keeps other plugins' crashes out, and it is a
@@ -102,6 +116,22 @@ public:
 	// Final by the time the constructor returns: the settings fetch that can
 	// replace the list is synchronous and happens there.
 	std::vector<std::string> GetModulesOfInterest() const;
+
+	//
+	// The performance tracker the CPU and memory histograms in the report
+	// come from. Set after construction, because this object is built
+	// inside the crash handler's constructor -- the first thing
+	// Initialize() does -- and the tracker does not exist yet.
+	//
+	// Null until then, and Collect() simply omits the histograms, which is
+	// what the availability check this replaced did on the shutdown path
+	// as well. The difference is that it now says so for one reason only:
+	// the tracker was never set, rather than "the plug-in is going away",
+	// which was true exactly when the report mattered most.
+	//
+	void SetPerformanceHistoryTracker(
+		std::shared_ptr<SEPerformanceHistoryTracker>
+			performanceHistoryTracker);
 
 	// Called from the exception path with the process already dying. Does no
 	// allocation it can avoid, touches no Qt, and must not throw.

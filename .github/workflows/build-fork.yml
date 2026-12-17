@@ -19,7 +19,7 @@ jobs:
   windows:
     runs-on: windows-2025-vs2026
     env:
-      CHECKOUT: 33.0.0
+      CHECKOUT: 33.0.3
       BUILD_OPTIONS: >-
         -DENABLE_DECKLINK=OFF -DENABLE_SYPHON=OFF -DENABLE_LIBFDK=OFF
         -DENABLE_NVENC=OFF -DENABLE_QSV11=OFF -DENABLE_VST=OFF
@@ -49,7 +49,7 @@ jobs:
       - name: Version
         shell: powershell
         run: |
-          "#define STREAMELEMENTS_PLUGIN_VERSION 20261006001039L" |
+          "#define STREAMELEMENTS_PLUGIN_VERSION 20261216001181L" |
             Out-File C:\local\obs-studio\plugins\obs-streamelements-core\streamelements\Version.generated.hpp
 
       # Si falla, los errores salen como avisos (::error::) para poder leerlos sin descargar el log.
@@ -68,39 +68,63 @@ jobs:
           cmake --build build_x64 --config RelWithDebInfo --target obs-streamelements-core 2>&1 | Tee-Object C:\local\build.log
           if ($LASTEXITCODE) { Select-String C:\local\build.log -Pattern 'error [A-Z]+[0-9]+|CMake Error' | Select-Object -First 15 | % { "::error::" + $_.Line }; exit 1 }
 
+      # Empaqueta (carpeta dentro del zip) el plugin, el LEEME y el instalador.
+      - name: Empaquetar
+        shell: pwsh
+        run: |
+          $d = "C:\local\SE.Live-arreglado"
+          New-Item -ItemType Directory $d | Out-Null
+          $bin = "C:\local\obs-studio\build_x64\rundir\RelWithDebInfo\obs-plugins\64bit"
+          Copy-Item "$bin\obs-streamelements-core.dll", "$bin\obs-streamelements-core.pdb", .github\LEEME.txt $d
+          # El instalador: un .exe pequeño que pide permiso de administrador y copia el arreglo.
+          $vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find VC\Auxiliary\Build\vcvars64.bat
+          cmd /c "call `"$vc`" >nul && cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE .github\installer\instalar.c /Fe:`"$d\Instalar arreglo.exe`" /link /SUBSYSTEM:WINDOWS user32.lib advapi32.lib shell32.lib /MANIFEST:EMBED `"/MANIFESTUAC:level='requireAdministrator' uiAccess='false'`""
+          if (-not (Test-Path "$d\Instalar arreglo.exe")) { throw "No se pudo crear el instalador" }
+          Compress-Archive -Path $d -DestinationPath C:\local\SE.Live-arreglado.zip
+
+      # Prueba el instalador con carpetas falsas: la nueva, la antigua y sin SE.Live.
+      - name: Probar el instalador
+        shell: pwsh
+        run: |
+          $exe = "C:\local\SE.Live-arreglado\Instalar arreglo.exe"
+          $good = (Get-FileHash C:\local\SE.Live-arreglado\obs-streamelements-core.dll).Hash
+          $new = "$env:ProgramData\obs-studio\plugins\obs-streamelements-core"
+          $old = "C:\Program Files\obs-studio\obs-plugins\64bit"
+          $n = "obs-streamelements-core.dll"
+          function Run { (Start-Process $exe /S -Wait -PassThru).ExitCode }
+          if ((Run) -ne 1) { throw "Sin SE.Live tendría que dar error" }
+          New-Item -ItemType Directory $old -Force | Out-Null; Set-Content "$old\$n" viejo
+          if ((Run) -ne 0 -or (Get-FileHash "$old\$n").Hash -ne $good) { throw "Falla la carpeta antigua" }
+          if ((Get-Content "$old\$n.bak") -ne "viejo") { throw "Falla la copia de seguridad" }
+          Remove-Item "$old\*"
+          New-Item -ItemType Directory "$new\bin\64bit" -Force | Out-Null
+          Set-Content "$new\$n" nuevo; Set-Content "$new\bin\64bit\$n" obs32
+          if ((Run) -ne 0 -or (Get-FileHash "$new\$n").Hash -ne $good) { throw "Falla la carpeta nueva" }
+          if ((Get-Content "$new\bin\64bit\$n") -ne "obs32") { throw "No debe tocar la copia de OBS 32" }
+          if (Test-Path "$old\$n") { throw "No debe crear una segunda copia" }
+          Write-Host "Instalador correcto"
+
       - uses: actions/upload-artifact@v4
         with:
-          name: obs-streamelements-core-parcheado
-          path: |
-            C:\local\obs-studio\build_x64\rundir\**\obs-streamelements-core.dll
-            C:\local\obs-studio\build_x64\rundir\**\obs-streamelements-core.pdb
+          name: SE.Live-arreglado
+          path: C:\local\SE.Live-arreglado.zip
           if-no-files-found: error
 
-      # En master: empaqueta (carpeta dentro del zip) y publica en Releases si esa versión aún no existe.
+      # En master: publica en Releases, o pone al día la versión si ya existe.
       - name: Publicar en Releases
         if: github.ref == 'refs/heads/master'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: v26.10.6.1039-obs33
-          TITLE: SE.Live 26.10.6.1039 Vertical Canvas Fix (OBS 33)
+          TAG: v26.12.16.1181-obs33
+          TITLE: SE.Live 26.12.16.1181 Vertical Canvas Fix (OBS 33)
         run: |
-          $d = "C:\local\SE.Live-arreglado"
-          New-Item -ItemType Directory $d | Out-Null
-          # OBS 33 puede cambiar la carpeta de salida: busca los archivos donde estén.
-          Get-ChildItem C:\local\obs-studio\build_x64\rundir -Recurse -Include obs-streamelements-core.dll, obs-streamelements-core.pdb | Copy-Item -Destination $d
-          Copy-Item .github\LEEME.txt $d
-          # El instalador: un .exe pequeño que pide permiso de administrador y copia el arreglo.
-          $vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -find VC\Auxiliary\Build\vcvars64.bat
-          cmd /c "call `"$vc`" >nul && cl /nologo /O2 /W3 /utf-8 /DUNICODE /D_UNICODE .github\installer\instalar.c /Fe:`"$d\Instalar arreglo.exe`" /link /SUBSYSTEM:WINDOWS user32.lib advapi32.lib /MANIFEST:EMBED `"/MANIFESTUAC:level='requireAdministrator' uiAccess='false'`""
-          if (-not (Test-Path "$d\Instalar arreglo.exe")) { throw "No se pudo crear el instalador" }
-          Compress-Archive -Path $d -DestinationPath C:\local\SE.Live-arreglado.zip
           gh release view $env:TAG 2>$null
           if ($LASTEXITCODE -eq 0) {
             # Ya existe: pone al día el título, la explicación y el zip.
             gh release edit $env:TAG --title $env:TITLE --notes-file .github/RELEASE_FORK.md
             gh release upload $env:TAG C:\local\SE.Live-arreglado.zip --clobber
           } else {
-            gh release create $env:TAG C:\local\SE.Live-arreglado.zip --target $env:GITHUB_SHA --title $env:TITLE --notes-file .github/RELEASE_FORK.md
+            gh release create $env:TAG --prerelease C:\local\SE.Live-arreglado.zip --target $env:GITHUB_SHA --title $env:TITLE --notes-file .github/RELEASE_FORK.md
           }
           if ($LASTEXITCODE -ne 0) { throw "No se pudo publicar la versión" }

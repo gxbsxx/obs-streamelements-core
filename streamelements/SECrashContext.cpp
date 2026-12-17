@@ -1,7 +1,9 @@
 #include "SECrashContext.hpp"
 
 #include "cef-headers.hpp"
-#include "SEGlobalStateManager.hpp"
+#include "SEMain.hpp"
+#include <obs-frontend-api.h>
+#include <QMainWindow>
 #include "SESecretRedactor.hpp"
 #include "SEUtils.hpp"
 #include "deps/zip/zip.h"
@@ -20,10 +22,19 @@
 #include <algorithm>
 
 #ifdef WIN32
-#include "deps/StackWalker/StackWalker.h"
 #include <io.h>
 #include <windows.h>
 #include <winuser.h>
+
+#if defined(SE_CRASH_HANDLER_SENTRY) && defined(_M_AMD64)
+#define SE_CRASH_CONTEXT_NATIVE_WALK
+// After <windows.h>, deliberately: this header needs it, and pulling it in
+// above would put it ahead of cef-headers.hpp, whose httplib must precede
+// <windows.h> or winsock2 redefines half of ws2def.h.
+#include "SECrashPlumbingUnwind.hpp"
+#else
+#include "deps/StackWalker/StackWalker.h"
+#endif
 #include <QString>
 #else
 #include <unistd.h>
@@ -103,11 +114,21 @@ static inline const char *IntToBuf(int value, char *buffer, size_t size)
 //
 #ifdef WIN32
 
-static class MyStackWalker : public StackWalker {
+class MyStackWalker
+#ifndef SE_CRASH_CONTEXT_NATIVE_WALK
+	: public StackWalker
+#endif
+{
 public:
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+	MyStackWalker()
+#else
 	MyStackWalker(int options) : StackWalker(options)
+#endif
 	{
+#ifndef SE_CRASH_CONTEXT_NATIVE_WALK
 		output.reserve(1024 * 16);
+#endif
 
 		//////////////////////////////////////////////////////
 		// Extract modules of interest from external JSON
@@ -237,6 +258,94 @@ public:
 	// itself clears.
 	void SetSkipLeadingOwnFrames(bool skip) { m_skippingOwnFrames = skip; }
 
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+	//
+	// The crash-plumbing functions, matched by exact function entry.
+	//
+	// The skip above assumes the innermost frame is ours. On the purecall
+	// door it is not -- the stack is
+	//
+	//     raise <- abort <- SentryPurecallHandler <- _purecall <- the fault
+	//
+	// so the skip disengages on `raise`, which is ucrtbase and not ours,
+	// having skipped nothing; the verdict then latches on
+	// SentryPurecallHandler two frames further down. That is the same
+	// rubber stamp the comment above describes, reached by a route frame
+	// OWNERSHIP cannot see. Measured on SELIVE-230, whose attached crash
+	// archive begins at `raise` and whose actual fault is a pure virtual
+	// call inside a third-party DirectShow capture filter.
+	//
+	// Matching the DOOR rather than the MODULE is what fixes it, and the
+	// distinction is load-bearing: skipping the CRT frames by module name
+	// would also skip a genuine fault in our own code, which is silent
+	// under-reporting and strictly worse than the over-reporting it cures.
+	// These are five named functions, matched byte-for-byte on their
+	// function entry rather than by name or by module.
+	//
+	// Optional: with no list supplied the old ownership-only rule stands,
+	// so nothing changes on a build that does not pass one.
+	//
+	void SetCrashPlumbingFunctions(const void *const *plumbing,
+				       size_t count)
+	{
+		m_plumbing = plumbing;
+		m_plumbingCount = count;
+	}
+
+	void Walk(const CONTEXT *context)
+	{
+		m_frameCount = 0;
+		hasMatchModuleOfInterest = false;
+		SEVisitCrashFrames(
+			context,
+			[](DWORD64 pc, DWORD64 imageBase, void *data) {
+				auto &self =
+					*static_cast<MyStackWalker *>(data);
+				auto &frame = self.m_frames[self.m_frameCount];
+				SEGetCrashImageName(imageBase, frame.name);
+
+				// The gate compares names without extensions, as WER
+				// does. Keep the extension in the text attachment.
+				char *dot = strrchr(frame.name, '.');
+				if (dot)
+					*dot = '\0';
+				const bool skip =
+					self.ShouldSkipFrame(frame.name, pc);
+				if (!skip)
+					self.RecordModuleInterest(frame.name);
+				if (dot)
+					*dot = '.';
+				if (skip)
+					return true;
+
+				frame.pc = pc;
+				frame.imageBase = imageBase;
+				return ++self.m_frameCount < MaxFrames;
+			},
+			this);
+	}
+
+	std::string FormatStack() const
+	{
+		std::string text;
+		for (size_t i = 0; i < m_frameCount; ++i) {
+			const auto &frame = m_frames[i];
+			char line[2 * MAX_PATH];
+			if (frame.imageBase)
+				snprintf(line, sizeof(line),
+					 "%s\t0x%llx\t+0x%llx\n",
+					 frame.name[0] ? frame.name
+						       : "(unknown)",
+					 frame.pc, frame.pc - frame.imageBase);
+			else
+				snprintf(line, sizeof(line),
+					 "(unknown)\t0x%llx\n", frame.pc);
+			text += line;
+		}
+		return text;
+	}
+#endif
+
 protected:
 	bool IsModuleOfInterest(const char *moduleName) const
 	{
@@ -251,20 +360,59 @@ protected:
 		return false;
 	}
 
+	bool ShouldSkipFrame(const char *module, DWORD64 pc)
+	{
+#ifndef SE_CRASH_CONTEXT_NATIVE_WALK
+		UNUSED_PARAMETER(pc);
+#endif
+		if (m_skippingOwnFrames) {
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+			if (m_plumbing && m_plumbingCount) {
+				//
+				// The door ONLY -- deliberately not "or a frame of
+				// ours". Our handler frames ARE door functions, so
+				// ownership adds nothing here and takes something
+				// away: on `_purecall <- our own destructor` the
+				// ownership test would skip the genuine faulting
+				// frame too, and we would silently stop reporting
+				// our own crashes. Caught by
+				// check_the_door_rule_still_reports_our_own_purecall
+				// while this was being written, not afterwards.
+				//
+				if (SEIsCrashPlumbingFrame(pc, m_plumbing,
+							   m_plumbingCount))
+					return true;
+
+				m_skippingOwnFrames = false;
+			} else
+#endif
+			{
+				// No door supplied: the ownership-only rule, exactly
+				// as it shipped.
+				if (IsModuleOfInterest(module))
+					return true;
+
+				m_skippingOwnFrames = false;
+			}
+		}
+		return false;
+	}
+
+	void RecordModuleInterest(const char *module)
+	{
+		if (!hasMatchModuleOfInterest)
+			hasMatchModuleOfInterest = IsModuleOfInterest(module);
+	}
+
+#ifndef SE_CRASH_CONTEXT_NATIVE_WALK
 	virtual void OnCallstackEntry(CallstackEntryType eType,
 				      CallstackEntry &entry) override
 	{
 		StackWalker::OnCallstackEntry(eType, entry);
 
-		if (!entry.offset)
+		if (!entry.offset ||
+		    ShouldSkipFrame(entry.moduleName, entry.offset))
 			return;
-
-		if (m_skippingOwnFrames) {
-			if (IsModuleOfInterest(entry.moduleName))
-				return;
-
-			m_skippingOwnFrames = false;
-		}
 
 #define LOCAL_SPACE "\t"
 		output += entry.loadedImageName;
@@ -279,18 +427,31 @@ protected:
 		output += "\n";
 #undef LOCAL_SPACE
 
-		if (!hasMatchModuleOfInterest)
-			hasMatchModuleOfInterest =
-				IsModuleOfInterest(entry.moduleName);
+		RecordModuleInterest(entry.moduleName);
 	}
+#endif
 
 public:
 	bool hasMatchModuleOfInterest = false;
 	std::vector<std::string> modulesOfInterest;
+#ifndef SE_CRASH_CONTEXT_NATIVE_WALK
 	std::string output;
+#endif
 
 private:
 	bool m_skippingOwnFrames = false;
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+	const void *const *m_plumbing = nullptr;
+	size_t m_plumbingCount = 0;
+	static constexpr size_t MaxFrames = 128;
+	struct RawFrame {
+		DWORD64 pc;
+		DWORD64 imageBase;
+		char name[MAX_PATH];
+	};
+	RawFrame m_frames[MaxFrames];
+	size_t m_frameCount = 0;
+#endif
 };
 
 #else
@@ -386,6 +547,16 @@ private:
 
 struct SECrashContext::Impl {
 	MyStackWalker *stackWalker = nullptr;
+
+	//
+	// Guarded, because the setter runs on the UI thread during startup and
+	// the read runs on whichever thread is crashing. The lock is held for
+	// a shared_ptr copy and nothing else -- no allocation, no I/O -- which
+	// is as little as the crash path can be asked to do for a pointer it
+	// cannot otherwise read safely.
+	//
+	std::mutex performanceHistoryTrackerMutex;
+	std::shared_ptr<SEPerformanceHistoryTracker> performanceHistoryTracker;
 };
 
 /* ================================================================= */
@@ -449,13 +620,22 @@ SECrashContext::SECrashContext()
 
 	m_impl = new Impl();
 
-#ifdef WIN32
+#if defined(WIN32) && !defined(SE_CRASH_CONTEXT_NATIVE_WALK)
 	m_impl->stackWalker = new MyStackWalker(
 		StackWalker::RetrieveSymbol | StackWalker::RetrieveLine |
 		StackWalker::RetrieveModuleInfo);
 #else
 	m_impl->stackWalker = new MyStackWalker();
 #endif
+}
+
+void SECrashContext::SetPerformanceHistoryTracker(
+	std::shared_ptr<SEPerformanceHistoryTracker> performanceHistoryTracker)
+{
+	std::lock_guard<std::mutex> guard(
+		m_impl->performanceHistoryTrackerMutex);
+
+	m_impl->performanceHistoryTracker = performanceHistoryTracker;
 }
 
 SECrashContext::~SECrashContext()
@@ -469,6 +649,23 @@ SECrashContext::~SECrashContext()
 	m_impl = nullptr;
 }
 
+void SECrashContext::SetCrashPlumbingFunctions(const void *const *plumbing,
+					       size_t count)
+{
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+	if (!m_impl || !m_impl->stackWalker)
+		return;
+
+	m_impl->stackWalker->SetCrashPlumbingFunctions(plumbing, count);
+#else
+	// Nothing to do: the macOS walker has no equivalent, and the defect
+	// this repairs was measured on Windows. Accepting the call and doing
+	// nothing keeps the header platform-neutral.
+	UNUSED_PARAMETER(plumbing);
+	UNUSED_PARAMETER(count);
+#endif
+}
+
 void SECrashContext::WalkStack(void *contextRecord,
 					   bool skipOwnLeadingFrames)
 {
@@ -477,7 +674,9 @@ void SECrashContext::WalkStack(void *contextRecord,
 
 	m_impl->stackWalker->SetSkipLeadingOwnFrames(skipOwnLeadingFrames);
 
-#ifdef WIN32
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+	m_impl->stackWalker->Walk(static_cast<const CONTEXT *>(contextRecord));
+#elif defined(WIN32)
 	m_impl->stackWalker->ShowCallstack(::GetCurrentThread(),
 					   (PCONTEXT)contextRecord);
 #else
@@ -818,10 +1017,9 @@ SECrashContext::Result SECrashContext::Collect()
 	// inside the crash handler -- losing the whole report rather than just
 	// the screenshot.
 	//
-	if (SEGlobalStateManager::IsInstanceAvailable()) {
+	{
 		auto mainWindow =
-			SEGlobalStateManager::GetInstance()
-				->mainWindow();
+			(QMainWindow *)obs_frontend_get_main_window();
 
 		if (mainWindow) {
 			addWindowCaptureToZip((HWND)mainWindow->winId(), 24,
@@ -1137,13 +1335,19 @@ SECrashContext::Result SECrashContext::Collect()
 		addCefValueToZip(sysMemoryInfo, L"system\\memory.json");
 	}
 
-	// Same guard as the window capture above: gone during shutdown, and a
-	// null dereference here would cost the entire report.
-	auto performanceTracker =
-		SEGlobalStateManager::IsInstanceAvailable()
-			? SEGlobalStateManager::GetInstance()
-				  ->GetPerformanceHistoryTracker()
-			: nullptr;
+	// Held rather than fetched (CORE-757): the availability check this
+	// replaced answered "no" during shutdown, which is exactly when a
+	// crash is worth reporting. Still null-checked, because a crash
+	// between the handler's construction and SetPerformanceHistoryTracker()
+	// finds nothing set.
+	std::shared_ptr<SEPerformanceHistoryTracker> performanceTracker;
+
+	{
+		std::lock_guard<std::mutex> guard(
+			m_impl->performanceHistoryTrackerMutex);
+
+		performanceTracker = m_impl->performanceHistoryTracker;
+	}
 
 	if (performanceTracker) {
 		// Histogram CPU & memory usage (past hour, 1 minute intervals)
@@ -1366,17 +1570,22 @@ SECrashContext::Result SECrashContext::Collect()
 		result.attachments.push_back({wstring_to_utf8(wtempBufPath)});
 	});
 
-	if (m_impl && m_impl->stackWalker &&
-	    m_impl->stackWalker->output.size()) {
+	if (m_impl && m_impl->stackWalker) {
+#ifdef SE_CRASH_CONTEXT_NATIVE_WALK
+		const auto stack = m_impl->stackWalker->FormatStack();
+#else
+		const auto &stack = m_impl->stackWalker->output;
+#endif
+		if (stack.empty())
+			return result;
+
 		// Retrieve temporary path
 		std::wstring wtempBufPath;
 		if (!GetTemporaryFilePath(L"stack", L".txt", wtempBufPath))
 			return result;
 
 		os_quick_write_utf8_file(wstring_to_utf8(wtempBufPath).c_str(),
-					 m_impl->stackWalker->output.c_str(),
-					 m_impl->stackWalker->output.size(),
-					 false);
+					 stack.c_str(), stack.size(), false);
 
 		result.attachments.push_back({wstring_to_utf8(wtempBufPath)});
 	}

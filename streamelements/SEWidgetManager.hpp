@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SEApiServices.hpp"
+
 #include <QWidget>
 #include <QPointer>
 #include <QDockWidget>
@@ -12,6 +14,8 @@
 
 #include "SEObsAppMonitor.hpp"
 #include "SEUtils.hpp"
+
+class SEStatePersistence;
 
 class SEWidgetManager :
 	public SEObsAppMonitor
@@ -49,7 +53,73 @@ public:
 	};
 
 public:
-	SEWidgetManager(QMainWindow* parent);
+	SEWidgetManager(QMainWindow *parent,
+			std::shared_ptr<SEApiServices> apiServices);
+
+protected:
+	//
+	// Handed to every browser widget and API handler created by a widget
+	// manager.
+	//
+	// Weak: this manager's destructor removes and deletes the docks, each
+	// dock destroys its browser widget, and every widget's API handler
+	// holds a strong reference to the bundle. A strong reference here is
+	// therefore a ring -- and the one that stalled shutdown, because the
+	// loop runs through a destructor rather than through refcounts, so
+	// nothing unwinds it.
+	//
+	std::weak_ptr<SEApiServices> m_apiServices;
+
+	//
+	// Locks it. Every caller is about to build a widget or an API
+	// handler, and a dead bundle means not building one.
+	//
+	std::shared_ptr<SEApiServices> ApiServices() const
+	{
+		return m_apiServices.lock();
+	}
+
+	//
+	// Read by the deferred tasks that save window state.
+	//
+	// Weak, and set after construction rather than injected, for the
+	// same destruction-order reason that makes SEStatePersistence borrow
+	// this manager: statePersistence is destroyed first, so a strong
+	// handle here would invert that and leave its four borrowed pointers
+	// dangling. Set-after-construction is also the only option -- the
+	// persistence object is built from this manager.
+	//
+	std::weak_ptr<SEStatePersistence> m_statePersistence;
+
+	//
+	// Liveness token for the lambdas connected to each dock's signals.
+	//
+	// Those connections use the THREE-argument QObject::connect, so their
+	// lifetime follows the DOCK rather than this manager -- and this
+	// manager is not a QObject, so there is no context object to hand it.
+	//
+	// ~SEWidgetManager hides and removes every dock, and both of those emit
+	// synchronously, from the BASE destructor: the derived part is already
+	// gone and the vtable has been demoted to one where
+	// SerializeDockingWidgets() is pure virtual -- which is exactly where
+	// the PersistState() those handlers schedule arrives, through the raw
+	// pointer SEStatePersistence borrows back to this manager. That is a
+	// _purecall, and it is what SELIVE-215 carries (CORE-2267).
+	//
+	// A dock can also outlive the manager rather than the other way round:
+	// SEDeleteDockWidgetWhenSafe() deliberately LEAKS one when UI teardown
+	// is not safe, and a leaked dock keeps its connections.
+	//
+	std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
+
+public:
+	void SetStatePersistence(
+		std::shared_ptr<SEStatePersistence> statePersistence)
+	{
+		m_statePersistence = statePersistence;
+	}
+
+public:
 	~SEWidgetManager();
 
 	/* central widget */
@@ -86,6 +156,14 @@ public:
 	void GetDockWidgetIdentifiers(std::vector<std::string>& result);
 
 	QDockWidget* GetDockWidget(const char* const id);
+
+	//
+	// Whether there is one, without handing out the widget. The host API
+	// asks only this -- addDockingWidget took the QDockWidget* purely as
+	// a success check and never used it -- and asking it this way keeps
+	// Qt out of the one signature a handler body reaches.
+	//
+	bool HasDockWidget(const char *const id);
 
 	DockWidgetInfo* GetDockWidgetInfo(const char* const id);
 

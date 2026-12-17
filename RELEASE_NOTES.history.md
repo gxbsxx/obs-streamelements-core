@@ -1,5 +1,34 @@
-### 26.10.6.1039
+### 26.12.16.1181
 
+- New: the Windows installer now uses the modern OBS plug-in location ahead of OBS Studio 34 while keeping standard and portable OBS 32.2.x and 33.0.x installations working. Install this update to ensure support for OBS 34 and newer.
+- Fix: Windows upgrades target the running OBS installation, preserve portable mode, and prevent old and new copies of SE.Live from adding duplicate menus or docks.
+- Fix: Windows setup and uninstall could crash while checking for files in a plug-in folder that did not exist.
+- Fix: importing from Streamlabs Desktop could fail or crash when its settings path was long, contained non-ASCII characters, or was unavailable.
+- Fix: loading a local asset larger than 4 GiB could fail, and a partial read could return the wrong data.
+- Fix: OBS could crash when a remote icon finished loading after the control that requested it was replaced or closed.
+- Fix: opening the source catalog no longer crashes OBS when the SVG Source plug-in is missing its data files or shader.
+- Fix: OBS could crash on exit if its broadcast button was destroyed before SE.Live finished cleaning up.
+- Fix: reading SE.Live settings while OBS was closing could crash the application.
+- Fix: resetting SE.Live onboarding could crash OBS while removing a dock's video preview.
+- Fix: the SE.Live crash reporter on Windows no longer loads debug symbols inside the failing OBS process when deciding whether to report a crash.
+- Fix: reordering SE.Live docks now finishes before OBS processes the pending window updates.
+- Fix: OBS could freeze on Windows at startup when restored SE.Live browser docks fought for focus.
+
+### 26.11.25.1141
+
+- New: added support for Razer WYVRN Chroma and Haptics integration
+- Fix: switching profiles through the host API failed for any profile whose name OBS changed to make a directory, such as "TWITCH Warlock" (the id `getAllProfiles` returns was rejected by `setCurrentProfile`)
+- Fix: OBS Studio could crash during shutdown while a page-created local HTTP server still had an unanswered request
+- Fix: OBS Studio could crash when a SE.Live dialog was closed while its browser was still shutting down
+- Fix: crash reports could be sent for crashes in OBS or Qt that SE.Live had no part in, when OBS crashed a second time inside its own crash dialog
+- Fix: if a SE.Live canvas ever loses its video, starting a stream or recording on it now fails with a message instead of closing OBS Studio
+- Fix: saving a Backtrack clip no longer leaves the output's resources behind, which repeated saves used to accumulate and a clean shutdown then reported as a leak
+- Fix: a hotkey pressed while OBS Studio is shutting down could crash it on the way out
+- Fix: OBS Studio could crash when starting a stream or recording from a SE.Live canvas, after OBS Studio’s video settings had been changed earlier in the same session
+- Fix: a single crash could be reported twice, and the second report was uploaded without asking for consent
+- Fix: OBS Studio could crash while a SE.Live “please wait” window was being closed, typically as OBS Studio shut down
+- Fix: crash reports are now grouped and named by the code that actually failed, instead of by the crash reporter itself
+- Fix: OBS Studio could crash while SE.Live docking panels were being removed, or as the plug-in shut down
 - Fix: SE.Live could stop OBS Studio from starting when its own settings file could not be opened, for example on a read-only or unreachable settings folder; it now starts with default settings instead
 - Fix: closing a SE.Live panel could crash OBS Studio if the panel was redrawn while it was closing
 - Fix: the crash reporter could itself crash while preparing a report, for users whose Windows user name contains accented or non-Latin characters, or when files in the OBS Studio settings folder changed at that moment
@@ -7,7 +36,22 @@
 - Fix: crash when exiting OBS Studio while a SE.Live dock was still starting up
 - Fix: SE.Live crashed on every start-up if its saved layout had been corrupted; the layout is now reset instead
 - Fix: OBS Studio could crash after a scene item group added through SE.Live was removed or ungrouped, the next time an item in that scene was selected, moved, renamed or changed
-- New: added support for Razer WYVRN Chroma and Haptics integration
+- Fix: OBS Studio could freeze completely when a scene was changed on a SE.Live canvas using a stinger transition — the window kept drawing but nothing responded, and the process had to be ended by hand
+- Fix: OBS Studio could freeze when a SE.Live canvas was looked up while another canvas was being added or removed
+- Fix: SE.Live could close OBS Studio instantly, without a crash report, when one of its pages sent an unexpected value to any of twenty-one plug-in functions
+- Fix: SE.Live panels could stop responding for the rest of the session after a single web request that never completed
+- Fix: a SE.Live dock could start up with no connection to OBS Studio, and stay unusable until it was reloaded
+- Fix: a SE.Live dialog requested without a description never answered, leaving the page waiting indefinitely
+- Fix: crashes when a scene or scene item changed while the canvas that owned it was being destroyed
+- Fix: OBS Studio could be left with scene collection autosave turned off, and a SE.Live progress window on screen, if a SE.Live operation was still open when OBS Studio closed
+- Fix: SE.Live's local file server checked request signatures against a key it had never initialised, so a signature it had not issued could be accepted
+- Fix: SE.Live ignored the system proxy bypass list, sending even requests to the local machine through a configured proxy
+- Fix: SE.Live leaked an internal listener, and any local web server its page had started, for every pop-up window and background panel opened; events could also be sent to panels that had already closed
+- Fix: small memory leak each time SE.Live scanned the settings folder for referenced files
+- Fix: saving a replay buffer clip from a SE.Live canvas leaked two internal references each time
+- Fix: adding a hotkey binding through the JavaScript API reported success when the binding had been rejected
+- Fix: on macOS, SE.Live's "open file location" did nothing instead of revealing the file in Finder
+- Infra: new code signing certificate on Windows
 
 ### 26.9.4.994
 

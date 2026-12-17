@@ -3,6 +3,7 @@
 #include "SEConfig.hpp"
 #include "SECrashConsentDialog.hpp"
 #include "SECrashContext.hpp"
+#include "SECrashPlumbingUnwind.hpp"
 #include "SEWerRegistration.h"
 #include "SEUtils.hpp"
 
@@ -75,6 +76,13 @@ static volatile LONG s_sawOutOfMemory = 0L;  // the allocation door (CORE-863)
 // Contact details from the last report the user filled in. Read once at
 // startup, so the crash path never has to touch the config to prefill the
 // prompt.
+//
+// The config PersistContactDetails() writes through. A file static because
+// that function is reached from the consent dialog's callbacks, which carry
+// no context; the constructor puts it here.
+//
+static std::shared_ptr<SEConfig> s_config;
+
 static std::string s_userName;
 static std::string s_userEmail;
 static std::string s_userDiscord;
@@ -724,13 +732,13 @@ static void SetSentryUser(const std::string &name, const std::string &email,
 // file write, guarded so it only happens when there is something to store, and
 // it sits on a path that is already about to zip the entire configuration tree
 // -- but it is still file I/O on a dying process, which is why it is not done
-// unconditionally.
+// unconditionally. SEConfig also skips the write if its lock is busy.
 //
 static void PersistContactDetails(const std::string &name,
 				  const std::string &email,
 				  const std::string &discord)
 {
-	auto config = SEConfig::GetInstance();
+	auto config = s_config;
 
 	if (!config)
 		return;
@@ -1059,6 +1067,12 @@ static void RegisterWerModule(uint64_t sentryInitThreadId,
 //
 //   - crash.kind falls back to "abort" rather than "exception".
 //
+#if defined(_M_AMD64)
+// Both defined below, beside the abort door they describe.
+static bool AdvanceContextPastCrashPlumbing(CONTEXT *context);
+static const void *const *CrashPlumbingFunctions(size_t *count);
+#endif
+
 static LONG HandleFatalException(PEXCEPTION_POINTERS pExceptionInfo,
 				 bool fromAbortDoor)
 {
@@ -1124,11 +1138,6 @@ static LONG HandleFatalException(PEXCEPTION_POINTERS pExceptionInfo,
 		}
 	}
 
-	if (s_crashContext)
-		s_crashContext->WalkStack(
-			pExceptionInfo->ContextRecord,
-			/*skipOwnLeadingFrames=*/fromAbortDoor);
-
 	// Stops host API calls from running once we are on the crash path. The
 	// consent prompt below is modal, and a modal message loop keeps
 	// dispatching to this process -- including Qt's posted events, and so
@@ -1142,7 +1151,98 @@ static LONG HandleFatalException(PEXCEPTION_POINTERS pExceptionInfo,
 	// module needs to know is that our handler is on the stack at all.
 	s_werRegistration.seHandlerActive = 1;
 
+	// And WHERE the crash machinery starts, for the outermost invocation
+	// only: the boundary the WER gate judges against (CORE-968). A
+	// re-entrant call must not move it inwards, or the frames of the first
+	// invocation stop being recognised as crash-handling machinery.
+	//
+	// The boundary sits just below the frame that actually FAULTED, not
+	// inside this function (CORE-4749). On the abort door this function's
+	// callers are plumbing too -- SentryAbortHandler, raise, abort,
+	// SentryPurecallHandler, _purecall -- and a boundary placed here left
+	// them above it. When a second fault then landed inside the host's
+	// crash dialog, the module skipped everything up to here, met
+	// SentryAbortHandler, and claimed a crash the in-process gate had
+	// just declined. That is SELIVE-47, SELIVE-20Y and SELIVE-25S on
+	// 26.11.18.1130: Qt purecalls with no frame of ours, reported anyway.
+	//
+	// The fault frame is the same one sentry is handed below: the advanced
+	// context on the abort door, the OS's own context on the SEH door. So
+	// the WER gate now judges exactly the stack the in-process gate did,
+	// and the two cannot disagree about the same death.
+	//
+	// The probe stays as the fallback for an advance that could not run:
+	// it is the previous boundary, so the worst case is the previous
+	// behaviour and never a worse one.
+	if (!s_werRegistration.seHandlerStackPointer) {
+		uint64_t boundary = 0;
+
+#if defined(_M_AMD64)
+		CONTEXT faultFrame = *pExceptionInfo->ContextRecord;
+
+		if (!fromAbortDoor ||
+		    AdvanceContextPastCrashPlumbing(&faultFrame))
+			boundary = SEStackBoundaryBelowFrame(&faultFrame);
+#endif
+
+		if (!boundary) {
+			volatile char frameProbe = 0;
+			boundary = (uint64_t)(uintptr_t)&frameProbe;
+		}
+
+		s_werRegistration.seHandlerStackPointer = boundary;
+	}
+
 	if (InterlockedIncrement(&s_insideExceptionFilter) == 1L) {
+		// The walker is shared. Only the first crash may populate it,
+		// and WER must already know where the fault stack starts.
+		if (s_crashContext) {
+#if defined(_M_AMD64)
+			if (fromAbortDoor) {
+				size_t plumbingCount = 0;
+				const void *const *plumbing =
+					CrashPlumbingFunctions(&plumbingCount);
+
+				s_crashContext->SetCrashPlumbingFunctions(
+					plumbing, plumbingCount);
+			}
+#endif
+
+			s_crashContext->WalkStack(
+				pExceptionInfo->ContextRecord,
+				/*skipOwnLeadingFrames=*/fromAbortDoor);
+		}
+
+		//
+		// What sentry gets. Only sentry: OBS's own filter below keeps
+		// the original, because its crash log should describe the
+		// process as the OS saw it, and the WalkStack() above has
+		// already made its own correction for our archive.
+		//
+		// On the SEH door there is nothing to correct -- the CONTEXT
+		// comes from the OS at the fault point, where we are not on
+		// the stack at all -- so this only ever runs for the abort
+		// door, and falls back to the original on any doubt.
+		//
+		EXCEPTION_POINTERS sentryPointers = *pExceptionInfo;
+
+#if defined(_M_AMD64)
+		CONTEXT sentryContext;
+		EXCEPTION_RECORD sentryRecord;
+
+		if (fromAbortDoor) {
+			sentryContext = *pExceptionInfo->ContextRecord;
+
+			if (AdvanceContextPastCrashPlumbing(&sentryContext)) {
+				sentryRecord = *pExceptionInfo->ExceptionRecord;
+				sentryRecord.ExceptionAddress =
+					(PVOID)sentryContext.Rip;
+
+				sentryPointers.ContextRecord = &sentryContext;
+				sentryPointers.ExceptionRecord = &sentryRecord;
+			}
+		}
+#endif
 		// The gate. A stack that never passed through our code is not
 		// ours to report: we skip sentry's filter entirely, so no event
 		// and no minidump are produced, and go straight to the host
@@ -1187,7 +1287,8 @@ static LONG HandleFatalException(PEXCEPTION_POINTERS pExceptionInfo,
 					// uploads the minidump out of process.
 					// Returns once the daemon has captured
 					// it, or on timeout.
-					s_sentryExceptionFilter(pExceptionInfo);
+					s_sentryExceptionFilter(
+						&sentryPointers);
 				}
 
 				// Before the host filter: OBS puts its own
@@ -1215,8 +1316,10 @@ static LONG HandleFatalException(PEXCEPTION_POINTERS pExceptionInfo,
 
 	// Only the outermost call clears it; a nested one leaving does not mean
 	// the handler is off the stack.
-	if (InterlockedDecrement(&s_insideExceptionFilter) == 0L)
+	if (InterlockedDecrement(&s_insideExceptionFilter) == 0L) {
 		s_werRegistration.seHandlerActive = 0;
+		s_werRegistration.seHandlerStackPointer = 0;
+	}
 
 	return EXCEPTION_CONTINUE_SEARCH;
 }
@@ -1330,12 +1433,41 @@ static void __cdecl SentryAbortHandler(int signum)
 
 	HandleFatalException(&pointers, true);
 
-	// Only reachable on re-entry -- HandleFatalException terminates the
-	// process on the first pass through. Hand back to sentry so a crash is
-	// still reported, then make sure abort() cannot return to its caller.
-	if (s_sentryAbortHandler)
+	// Reached only if HandleFatalException() returned, and on the first pass
+	// it never does -- every path through its outermost branch ends in
+	// TerminateProcess(). So arriving here means this is a RE-ENTRANT abort:
+	// an outer pass is still in flight, further up this same stack.
+	//
+	// That happens routinely, and the mechanism is worth stating because it is
+	// not obvious. The crash path puts modal windows up -- our consent prompt,
+	// and then OBS's own MessageBoxA in main_crash_handler(). A modal message
+	// loop keeps pumping, so Qt timers and posted events keep firing on a
+	// process that is already half destroyed, and a second pure virtual call
+	// lands inside the first crash. SELIVE-3J carries both sequences in one
+	// trace: _purecall -> SentryPurecallHandler -> abort, twice, with
+	// MessageBoxA between them.
+	//
+	// Handing that to sentry's displaced handler used to be unconditional, and
+	// it manufactured a second event for the same process death -- one that
+	// skips the module-of-interest gate AND the consent prompt, because both
+	// of those live in HandleFatalException() above. 2,044 events across
+	// 1,275 machines arrived that way, titled "handle_sigabrt" after sentry's
+	// handler frame rather than after anything that broke. That is the largest
+	// crash family in the project, and not one of them is a crash.
+	//
+	// The safety net it was written for is still worth having, so it is kept
+	// and merely conditioned correctly: s_insideExceptionFilter is back to 0
+	// only when the pass that just returned was the OUTERMOST one -- i.e. our
+	// own path failed to run to completion, which would be a bug in it.
+	// Degrading to sentry's old behaviour then is better than silence.
+	// Degrading to it on an ordinary re-entry is just a duplicate report the
+	// user was never asked about.
+	if (InterlockedCompareExchange(&s_insideExceptionFilter, 0L, 0L) ==
+		    0L &&
+	    s_sentryAbortHandler)
 		s_sentryAbortHandler(signum);
 
+	// Make sure abort() cannot return to its caller.
 	TerminateProcess(GetCurrentProcess(), 3);
 }
 
@@ -1357,9 +1489,96 @@ static void __cdecl SentryPurecallHandler(void)
 	abort();
 }
 
+//
+// The abort door hands sentry a CONTEXT captured inside our own handler, so
+// every event it produces is titled after our plumbing rather than after the
+// fault. Sentry titles a native event by its innermost frame, and on this door
+// the innermost frames are always some permutation of SentryAbortHandler,
+// raise, abort, SentryPurecallHandler and _purecall. Measured over 90 days,
+// that is what puts thousands of unrelated faults under a handful of titles
+// and makes the issue list unreadable (CORE-2267).
+//
+// WalkStack() already corrects for this on OUR copy of the stack, via
+// skipOwnLeadingFrames. The event did not get the same correction. This closes
+// that asymmetry: it walks the synthetic context forward until the frame is no
+// longer one of ours, and sentry is handed THAT.
+//
+// Deliberately exact, not heuristic. A frame is skipped only when its function
+// entry is byte-identical to one of a fixed set of known plumbing functions --
+// never because of the module it lives in, which would also match the real
+// fault whenever the fault is in our code.
+//
+// Fails safe in every direction. No function entry, an unwind that throws, a
+// null instruction pointer, a stack pointer that does not strictly increase,
+// more than a handful of frames, or never leaving our own machinery at all --
+// any of those returns false and the caller keeps the ORIGINAL context. The
+// worst case is exactly today's behaviour, never a worse one.
+//
+// The walk itself is in SECrashPlumbingUnwind.cpp, which depends on nothing
+// but windows.h so that tests/ can compile it and drive the real
+// RtlVirtualUnwind over a real stack -- the half a model of the decision
+// cannot speak to, and says so.
+//
+// The __try below it is exercised too, which was also written off as
+// untestable: pointing Rsp at reserved, never-committed memory faults the
+// unwinder on demand, and removing the guard takes the test process down
+// with an ACCESS_VIOLATION, so it is the guard that catches it. What stays
+// unverified is now only the surrounding catastrophe -- a process already
+// dying, where the fault lands somewhere else entirely -- rather than the
+// mechanism.
+//
+#if defined(_M_AMD64)
+
+extern "C" int __cdecl _purecall(void);
+
+//
+// The whole abort door, in the order it stacks up:
+//   SentryAbortHandler <- raise <- abort <- SentryPurecallHandler
+//     <- _purecall <- the code that actually broke
+// and, without the purecall leg, the plain abort() case.
+//
+// This list IS the definition of the door, which is why it stays here
+// rather than travelling with the code that consumes it: a leg added
+// above without a line here would be walked straight past.
+//
+// TWO things consume it now, and they are the two halves of the same
+// confusion. The context advance uses it so sentry is told where the
+// FAULT is rather than where our handler is; the module-of-interest gate
+// uses it so it can tell our handler's frames from the fault's, which
+// frame ownership alone cannot do once the innermost frames are the CRT's
+// (SELIVE-230). One list, so the two can never disagree about what the
+// door is.
+//
+static const void *const *CrashPlumbingFunctions(size_t *count)
+{
+	static const void *const plumbing[] = {
+		(const void *)&SentryAbortHandler,
+		(const void *)&SentryPurecallHandler,
+		(const void *)&abort,
+		(const void *)&raise,
+		(const void *)&_purecall,
+	};
+
+	if (count)
+		*count = sizeof(plumbing) / sizeof(plumbing[0]);
+
+	return plumbing;
+}
+
+static bool AdvanceContextPastCrashPlumbing(CONTEXT *context)
+{
+	size_t count = 0;
+	const void *const *plumbing = CrashPlumbingFunctions(&count);
+
+	return SEAdvanceContextPastPlumbing(context, plumbing, count);
+}
+
+#endif // _M_AMD64
+
 /* ================================================================= */
 
-SESentryCrashHandler::SESentryCrashHandler()
+SESentryCrashHandler::SESentryCrashHandler(std::shared_ptr<SEConfig> config)
+	: SECrashHandler(config)
 {
 	if (s_initialized)
 		return;
@@ -1523,7 +1742,7 @@ SESentryCrashHandler::SESentryCrashHandler()
 	// Read here rather than on the crash path, both to prefill the prompt
 	// and so that a crash which never reaches the prompt -- a fast-fail
 	// caught by WER, say -- still says who it came from.
-	auto config = SEConfig::GetInstance();
+	s_config = config;
 
 	if (config) {
 		s_userName = config->GetCrashReportUserName();
@@ -1591,6 +1810,14 @@ SESentryCrashHandler::SESentryCrashHandler()
 	     release.c_str());
 }
 
+void SESentryCrashHandler::OnReportingServicesSet()
+{
+	if (s_crashContext) {
+		s_crashContext->SetPerformanceHistoryTracker(
+			m_performanceHistoryTracker);
+	}
+}
+
 void SESentryCrashHandler::StopAsyncHangDetection()
 {
 	// No hang detection yet. sentry-native has its own app-hang tracking
@@ -1600,10 +1827,10 @@ void SESentryCrashHandler::StopAsyncHangDetection()
 
 SESentryCrashHandler::~SESentryCrashHandler()
 {
-	// Deliberately not calling sentry_close(): the BugSplat handler likewise
-	// never tears down, on the grounds that shutting the reporter down early
-	// loses exceptions thrown during shutdown. See
-	// SEGlobalStateManager::Shutdown().
+	// Deliberately not calling sentry_close(): the BugSplat handler
+	// likewise never tears down, on the grounds that shutting the reporter
+	// down early loses exceptions thrown during shutdown. See
+	// SEMain::Shutdown().
 	//
 	// The exception filter is left installed for the same reason, and
 	// s_crashContext is left alive because a filter running on another

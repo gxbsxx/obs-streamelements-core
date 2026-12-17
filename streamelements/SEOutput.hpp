@@ -1,13 +1,20 @@
 #pragma once
 
 #include <obs-frontend-api.h>
+#include "SEObsOutputType.hpp"
 #include "SEVideoComposition.hpp"
 #include "SEAudioComposition.hpp"
 
 #include <shared_mutex>
 
-
-enum ObsOutputType { StreamingOutput, RecordingOutput, ReplayBufferOutput };
+//
+// Forward declarations: the custom output factories resolve composition ids
+// through these, and take them as borrowed pointers rather than reaching for
+// the global state manager.
+//
+class SEVideoCompositionManager;
+class SEAudioCompositionManager;
+class SEHostEventDispatcher;
 
 class SEOutputBase
 	: public SEVideoCompositionEventListener,
@@ -97,6 +104,25 @@ public:
 				Reset();
 
 				if (m_obsEncoderInfo.get()) {
+					//
+					// Resolved before the encoder exists,
+					// so a video reset in flight refuses
+					// the encoder rather than binding it
+					// to an absent video output. A null
+					// encoder->media faults in libobs the
+					// same way a stale one does.
+					// CORE-4627.
+					//
+					video_t *video = m_videoCompositionBase
+								 ->GetVideo();
+
+					if (!video) {
+						blog(LOG_ERROR,
+						     "[obs-streamelements-core]: no video output available, refusing to create output video encoder");
+
+						return nullptr;
+					}
+
 					result =
 						SETRACE_AUTODECREF(DeserializeObsVideoEncoder(
 						m_obsEncoderInfo));
@@ -128,10 +154,8 @@ public:
 						obs_encoder_set_scaled_size(
 							result, width, height);
 
-						obs_encoder_set_video(
-							result,
-							m_videoCompositionBase
-								->GetVideo());
+						obs_encoder_set_video(result,
+								      video);
 
 						m_customEncoder = SETRACE_ADDREF(
 							obs_encoder_get_ref(
@@ -409,6 +433,8 @@ private:
 	ObsStateDependencyType m_obsStateDependency = Streaming;
 	ObsOutputType m_obsOutputType = StreamingOutput;
 
+	std::shared_ptr<SEHostEventDispatcher> m_hostEventDispatcher;
+
 public:
 	SEOutputBase(
 		std::string id, std::string name,
@@ -418,8 +444,19 @@ public:
 			videoComposition,
 		std::shared_ptr<SEAudioCompositionBase>
 			audioComposition,
-		CefRefPtr<CefDictionaryValue> auxData);
+		CefRefPtr<CefDictionaryValue> auxData,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher);
 	virtual ~SEOutputBase();
+
+	//
+	// Public because the two dispatch helpers in SEOutput.cpp are file
+	// statics that are handed the output -- they announce on its behalf,
+	// so they read the dispatcher off it rather than fetching one.
+	//
+	std::shared_ptr<SEHostEventDispatcher> HostEventDispatcher()
+	{
+		return m_hostEventDispatcher;
+	}
 
 	std::string GetId() { return m_id; }
 	std::string GetName() { return m_name; }
@@ -433,6 +470,27 @@ public:
 
 	virtual bool IsActive();
 
+protected:
+	//
+	// IsActive() without the lock, for callers that already hold
+	// m_mutex -- SerializeOutput() is the one, and it asks twice.
+	//
+	// It held the lock at function scope and called IsActive(), which
+	// takes the same m_mutex again. Acquiring a std::shared_mutex
+	// recursively is undefined behaviour even for shared ownership, and
+	// MSVC backs it with an SRWLOCK that Microsoft documents as
+	// non-recursive: a writer arriving between the two acquisitions --
+	// SetEnabled(), Start() and Stop() are the writers -- deadlocks the
+	// second against a lock this thread already holds.
+	//
+	// Non-virtual on purpose. IsActive() is declared virtual but nothing
+	// overrides it, so there is no dispatch to lose; a future override
+	// would want to override this one too, which is why it is protected
+	// rather than private. Same shape as StartInternal() below.
+	//
+	bool IsActiveInternal();
+
+public:
 	virtual bool CanDisable() { return false; }
 
 	virtual bool IsObsNativeOutput() { return false; }
@@ -526,10 +584,11 @@ public:
 			audioComposition,
 		std::vector<uint32_t> audioTracks,
 		std::vector<std::shared_ptr<VideoEncoderTemplate>> videoEncoders, obs_service_t *service,
-		const char *bindToIP, CefRefPtr<CefDictionaryValue> auxData)
+		const char *bindToIP, CefRefPtr<CefDictionaryValue> auxData,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
 		: SEOutputBase(id, name, StreamingOutput, Streaming,
 					   videoComposition, audioComposition,
-					   auxData),
+					   auxData, hostEventDispatcher),
 		  m_service(service),
 		  m_audioTracks(audioTracks),
 		  m_videoEncoderTemplates(videoEncoders)
@@ -577,7 +636,10 @@ public:
 	}
 
 	static std::shared_ptr<SECustomStreamingOutput>
-	Create(CefRefPtr<CefValue> input);
+	Create(CefRefPtr<CefValue> input,
+	       SEVideoCompositionManager *videoCompositionManager,
+	       SEAudioCompositionManager *audioCompositionManager,
+	       std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher);
 
 	virtual bool IsObsNativeOutput() override { return false; }
 
@@ -604,8 +666,12 @@ public:
 		std::shared_ptr<SEVideoCompositionBase>
 			videoComposition,
 		std::shared_ptr<SEAudioCompositionBase>
-			audioComposition)
-		: SEOutputBase(id, name, StreamingOutput, Streaming, videoComposition, audioComposition, CefDictionaryValue::Create())
+			audioComposition,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
+		: SEOutputBase(id, name, StreamingOutput, Streaming,
+					   videoComposition, audioComposition,
+					   CefDictionaryValue::Create(),
+					   hostEventDispatcher)
 	{
 	}
 
@@ -646,10 +712,12 @@ public:
 		std::shared_ptr<SEVideoCompositionBase>
 			videoComposition,
 		std::shared_ptr<SEAudioCompositionBase>
-			audioComposition)
+			audioComposition,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
 		: SEOutputBase(id, name, RecordingOutput, Recording,
 					   videoComposition, audioComposition,
-					   CefDictionaryValue::Create())
+					   CefDictionaryValue::Create(),
+					   hostEventDispatcher)
 	{
 	}
 
@@ -716,10 +784,11 @@ public:
 			audioComposition,
 		std::vector<uint32_t> audioTracks,
 		std::vector<std::shared_ptr<VideoEncoderTemplate>> videoEncoders,
-		CefRefPtr<CefDictionaryValue> auxData)
+		CefRefPtr<CefDictionaryValue> auxData,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
 		: SEOutputBase(id, name, RecordingOutput, None,
 					   videoComposition, audioComposition,
-					   auxData),
+					   auxData, hostEventDispatcher),
 		  m_recordingSettings(recordingSettings),
 		  m_audioTracks(audioTracks),
 		  m_videoEncoderTemplates(videoEncoders)
@@ -747,7 +816,10 @@ public:
 	}
 
 	static std::shared_ptr<SECustomRecordingOutput>
-	Create(CefRefPtr<CefValue> input);
+	Create(CefRefPtr<CefValue> input,
+	       SEVideoCompositionManager *videoCompositionManager,
+	       SEAudioCompositionManager *audioCompositionManager,
+	       std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher);
 
 	virtual bool IsObsNativeOutput() override { return false; }
 
@@ -777,11 +849,13 @@ public:
 		std::shared_ptr<SEVideoCompositionBase>
 			videoComposition,
 		std::shared_ptr<SEAudioCompositionBase>
-			audioComposition)
+			audioComposition,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
 		: SEOutputBase(id, name, ReplayBufferOutput,
 					   ReplayBuffer,
 					   videoComposition, audioComposition,
-					   CefDictionaryValue::Create())
+					   CefDictionaryValue::Create(),
+					   hostEventDispatcher)
 	{
 	}
 
@@ -855,10 +929,11 @@ public:
 			audioComposition,
 		std::vector<uint32_t> audioTracks,
 		std::vector<std::shared_ptr<VideoEncoderTemplate>> videoEncoders,
-		CefRefPtr<CefDictionaryValue> auxData)
+		CefRefPtr<CefDictionaryValue> auxData,
+		std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher)
 		: SEOutputBase(id, name, ReplayBufferOutput, Streaming,
 					   videoComposition, audioComposition,
-					   auxData),
+					   auxData, hostEventDispatcher),
 		  m_recordingSettings(recordingSettings),
 		  m_audioTracks(audioTracks),
 		  m_videoEncoderTemplates(videoEncoders)
@@ -885,7 +960,10 @@ public:
 	}
 
 	static std::shared_ptr<SECustomReplayBufferOutput>
-	Create(CefRefPtr<CefValue> input);
+	Create(CefRefPtr<CefValue> input,
+	       SEVideoCompositionManager *videoCompositionManager,
+	       SEAudioCompositionManager *audioCompositionManager,
+	       std::shared_ptr<SEHostEventDispatcher> hostEventDispatcher);
 
 	virtual bool IsObsNativeOutput() override { return false; }
 
