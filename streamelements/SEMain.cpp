@@ -444,13 +444,14 @@ void SEMain::Initialize(QMainWindow *obs_main_window)
 		std::make_shared<SEAuxiliaryControlsBuilder>(m_apiServices);
 
 	//
-	// The dialog, and the registry that raises it when a long-running
-	// API call opens a transaction.
+	// Fork: no "Please wait..." dialog. It has a parent but no window
+	// flag, so Qt embeds it in the main window instead of floating it: it
+	// blocks nothing and just covers the menus and the streaming buttons
+	// for as long as a transaction stays open (up to 60 seconds each).
+	// The registry accepts a null dialog and still defers the autosave.
 	//
-	m_pleaseWaitWindow = SEPleaseWaitWindow::Create(mainWindow());
 	m_obsApiTransactionManager =
-		std::make_shared<SEObsApiTransactionManager>(
-			m_pleaseWaitWindow);
+		std::make_shared<SEObsApiTransactionManager>(nullptr);
 
 	//
 	// Before the menu manager, which takes it: two of its menu items
